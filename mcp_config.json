@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "multi-model-bridge": {
+      "command": "python",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/server.py",
+        "--data-dir",
+        "${PLUGIN_DATA}"
+      ],
+      "env": {
+        "PYTHONUTF8": "1",
+        "PYTHONIOENCODING": "utf-8"
+      }
+    }
+  }
+}

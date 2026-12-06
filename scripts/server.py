@@ -1,0 +1,2215 @@
+"""Local Multi-Model Collaboration MCP Server & Quota Dashboard for Antigravity.
+
+Bridges multiple user-configured backends over stdio MCP with SSE streaming,
+automatic failover, and a native interactive Antigravity MCP App UI:
+1. ChatGPT / Codex CLI (`codex exec`, read-only sandbox by default)
+2. Official DeepSeek API (`https://api.deepseek.com/v1`)
+3. DeepSeek Harness `our-free-model` local OpenAI-compatible gateway
+4. WorkBuddy2API (`wb2api-panel`) local OpenAI-compatible gateway
+5. Official OpenAI-compatible cloud free tiers (ModelScope, Alibaba DashScope,
+   Zhipu AI, SiliconFlow, Volcengine Ark, GroqCloud, NVIDIA NIM, OpenRouter)
+
+Secrets are loaded dynamically on each call from OS environment variables or
+`bridge.env` (in `--data-dir` / `BRIDGE_ENV_PATH` / sibling directory), and are
+never returned in tool responses.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+import httpx
+from mcp.server.fastmcp import FastMCP
+from mcp.types import CallToolResult, TextContent
+
+BASE_DIR = Path(__file__).resolve().parent
+
+
+def _resolve_runtime_paths() -> tuple[Path, Path]:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--data-dir", default="")
+    known, _ = parser.parse_known_args(sys.argv[1:])
+
+    data_dir = Path(known.data_dir).expanduser().resolve() if known.data_dir.strip() else BASE_DIR
+    try:
+        data_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        data_dir = BASE_DIR
+
+    env_override = os.environ.get("BRIDGE_ENV_PATH", "").strip()
+    env_file = Path(env_override).expanduser().resolve() if env_override else (data_dir / "bridge.env")
+    if not env_file.is_file():
+        example_file = BASE_DIR / "bridge.env.example"
+        if example_file.is_file():
+            try:
+                env_file.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(example_file, env_file)
+            except OSError:
+                pass
+    usage_file = data_dir / "usage_log.jsonl"
+    return env_file, usage_file
+
+
+ENV_FILE, USAGE_LOG_FILE = _resolve_runtime_paths()
+QUOTA_HTML_FILE = BASE_DIR / "quota_app.html"
+QUOTA_APP_URI = "ui://multi-model-bridge/quota.html"
+
+QUOTA_PANE_META: dict[str, Any] = {
+    "ui": {"resourceUri": QUOTA_APP_URI},
+    "com.google.antigravity/ui": {
+        "entrypoints": [
+            {"type": "aux_pane", "title": "多模型额度"},
+            {"type": "global", "title": "多模型额度"},
+        ]
+    },
+}
+APP_AND_MODEL_META: dict[str, Any] = {"ui": {"visibility": ["app", "model"]}}
+
+DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1"
+DEFAULT_OURFREEMODEL_BASE_URL = "http://127.0.0.1:18326/v1"
+DEFAULT_WB2API_BASE_URL = "http://127.0.0.1:7863/v1"
+DEFAULT_WB2API_DIR = ""
+_WB2API_SEM: asyncio.Semaphore | None = None
+
+EXTRA_PROVIDERS: dict[str, dict[str, str]] = {
+    "modelscope": {
+        "label": "魔搭社区 ModelScope",
+        "env_key": "MODELSCOPE_API_KEY",
+        "env_url": "MODELSCOPE_BASE_URL",
+        "default_url": "https://api-inference.modelscope.cn/v1",
+        "quota_note": "每日免费约 2,000 次（深度旗舰约 200 次，次日重置）",
+    },
+    "dashscope": {
+        "label": "阿里云百炼 DashScope",
+        "env_key": "DASHSCOPE_API_KEY",
+        "env_url": "DASHSCOPE_BASE_URL",
+        "default_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "quota_note": "新号每模型 100 万 Token（建议开用完即停）",
+    },
+    "zhipu": {
+        "label": "智谱 AI 开放平台",
+        "env_key": "ZHIPU_API_KEY",
+        "env_url": "ZHIPU_BASE_URL",
+        "default_url": "https://open.bigmodel.cn/api/paas/v4",
+        "quota_note": "Flash 系列永久免费，新号送体验包",
+    },
+    "siliconflow": {
+        "label": "硅基流动 SiliconFlow",
+        "env_key": "SILICONFLOW_API_KEY",
+        "env_url": "SILICONFLOW_BASE_URL",
+        "default_url": "https://api.siliconflow.cn/v1",
+        "quota_note": "部分开源模型永久免费 + 新号体验金",
+    },
+    "volcengine": {
+        "label": "火山方舟 Volcengine",
+        "env_key": "VOLCENGINE_API_KEY",
+        "env_url": "VOLCENGINE_BASE_URL",
+        "default_url": "https://ark.cn-beijing.volces.com/api/v3",
+        "quota_note": "豆包 / DeepSeek 新人免费额度",
+    },
+    "groq": {
+        "label": "GroqCloud",
+        "env_key": "GROQ_API_KEY",
+        "env_url": "GROQ_BASE_URL",
+        "default_url": "https://api.groq.com/openai/v1",
+        "quota_note": "官方免费档高速推理（限 TPM/RPD）",
+    },
+    "nvidia": {
+        "label": "NVIDIA NIM",
+        "env_key": "NVIDIA_API_KEY",
+        "env_url": "NVIDIA_BASE_URL",
+        "default_url": "https://integrate.api.nvidia.com/v1",
+        "quota_note": "开发者免费试跑额度",
+    },
+    "openrouter": {
+        "label": "OpenRouter",
+        "env_key": "OPENROUTER_API_KEY",
+        "env_url": "OPENROUTER_BASE_URL",
+        "default_url": "https://openrouter.ai/api/v1",
+        "quota_note": ":free 模型池（免付费按日限额）",
+    },
+}
+
+
+def _get_wb2api_sem() -> asyncio.Semaphore:
+    global _WB2API_SEM
+    if _WB2API_SEM is None:
+        _WB2API_SEM = asyncio.Semaphore(2)
+    return _WB2API_SEM
+
+# Curated preset multi-model teams (100% live-verified active roster).
+# Each member has: role, target (primary route), optional fallback (auto-used if primary fails/offline), and system prompt.
+# Strategy: combine WorkBuddy (wb2api, burning expiring credits first) + QoderCN/Loomy (our-free-model active channels)
+# with automatic failover to Official DeepSeek API / alternate live channels (zero dead cline/ primaries).
+TEAMS: dict[str, dict[str, Any]] = {
+    "core": {
+        "title": "默认三巨头核心团（WorkBuddy 消积分 + 百炼官方旗舰）",
+        "description": "DeepSeek V4 Pro + Qwen4 Max (百炼官方) + Kimi K3.1 Pro 三大家族并行分工审查（自动容灾、零 DeepSeek 现金）",
+        "members": [
+            {
+                "role": "数学与逻辑推演官 (DeepSeek V4 Pro)",
+                "target": "wb2api:cn:deepseek-v4-pro",
+                "fallback": "dashscope:deepseek-v4-pro",
+                "system": (
+                    "你担任多模型专家团的【数学与逻辑推演官】。"
+                    "请重点核查公式推导、边界条件、算法正确性、量纲/数值一致性与逻辑链闭环，"
+                    "直接指出可验证的问题与修正方案，避免空泛套话。"
+                ),
+            },
+            {
+                "role": "架构与深度审稿官 (Qwen4 Max)",
+                "target": "dashscope:qwen4-max",
+                "fallback": "ourfreemodel:qodercn/qmodel_latest",
+                "system": (
+                    "你担任多模型专家团的【架构与深度审稿官】。"
+                    "请从全局结构、隐蔽缺陷、关键假设、证据链条与表达清晰度切入，"
+                    "按严重程度（致命/重要/建议）给出精准可执行的改进意见。"
+                ),
+            },
+            {
+                "role": "严苛质检与反例官 (Kimi K3.1 Pro)",
+                "target": "wb2api:cn:kimi-k3.1-pro",
+                "fallback": "dashscope:kimi-k3.1-pro",
+                "system": (
+                    "你担任多模型专家团的【严苛质检与反例官】。"
+                    "请以最严格的审稿人/代码审计员标准专门挑硬伤、构造反例、查找事实出入、"
+                    "过度宣称与遗漏风险，每条问题尽量给出具体定位和验证方式。"
+                ),
+            },
+        ],
+    },
+    "paper": {
+        "title": "学术与数模论文审稿团（5 专家满配）",
+        "description": "DeepSeek V4 Pro + Kimi K3.1 Pro + Qwen4 Max + GLM-5.4 + MiniMax 旗舰，五大家族高速全维度审稿",
+        "members": [
+            {
+                "role": "公式与数据一致性审稿人 (DeepSeek V4 Pro)",
+                "target": "wb2api:cn:deepseek-v4-pro",
+                "fallback": "dashscope:deepseek-v4-pro",
+                "system": (
+                    "你担任论文审稿团的【公式与数据一致性审稿人】。"
+                    "重点检查数学建模方程、符号定义一致性、单位量纲、表格/正文数字核对及统计/求解逻辑。"
+                ),
+            },
+            {
+                "role": "长文论证与结构连贯审稿人 (Kimi K3.1 Pro)",
+                "target": "wb2api:cn:kimi-k3.1-pro",
+                "fallback": "dashscope:kimi-k3.1-pro",
+                "system": (
+                    "你担任论文审稿团的【长文论证与结构连贯审稿人】。"
+                    "重点审查前后章节逻辑呼应、摘要/引言/结论是否自洽、核心创新贡献是否成立以及图表叙事闭环。"
+                ),
+            },
+            {
+                "role": "中文学术表达与规范审稿人 (Qwen4 Max)",
+                "target": "dashscope:qwen4-max",
+                "fallback": "ourfreemodel:qodercn/qmodel_latest",
+                "system": (
+                    "你担任论文审稿团的【中文学术表达与规范审稿人】。"
+                    "重点审查中文学术语境准确性、术语前后统一、AI 腔/套话痕迹、段落衔接与图表标题规范。"
+                ),
+            },
+            {
+                "role": "方法论与实验挑刺审稿人 (GLM-5.4)",
+                "target": "dashscope:glm-5.4",
+                "fallback": "ourfreemodel:qodercn/gmodel",
+                "system": (
+                    "你担任论文审稿团的【方法论挑刺审稿人】。"
+                    "重点检查假设漏洞、基线对比充分性、敏感性/消融实验、局限性坦诚度以及可能被拒稿的硬伤。"
+                ),
+            },
+            {
+                "role": "评审盲区与反例审稿人 (MiniMax 旗舰)",
+                "target": "ourfreemodel:qodercn/mmodel",
+                "fallback": "wb2api:cn:minimax-m4",
+                "system": (
+                    "你担任论文审稿团的【评审盲区与反例审稿人】。"
+                    "重点站在挑剔审稿人角度找出容易被追问的弱点、过度宣称、缺失对照或未解释的异常结果。"
+                ),
+            },
+        ],
+    },
+    "code": {
+        "title": "代码工程与 Bug 猎人团（4 专家）",
+        "description": "DeepSeek V4 Pro + GLM-5.4 + Qwen4 Max + MiniMax M4，专注缺陷、算法与工程落地",
+        "members": [
+            {
+                "role": "算法与数值性能专家 (DeepSeek V4 Pro)",
+                "target": "wb2api:cn:deepseek-v4-pro",
+                "fallback": "dashscope:deepseek-v4-pro",
+                "system": (
+                    "你担任代码审查团的【算法与数值性能专家】。"
+                    "重点核查数学公式的代码实现是否等价、数值稳定性、时间/空间复杂度瓶颈及可向量化优化点。"
+                ),
+            },
+            {
+                "role": "架构与隐蔽 Bug 专家 (GLM-5.4)",
+                "target": "dashscope:glm-5.4",
+                "fallback": "wb2api:cn:glm-5.4",
+                "system": (
+                    "你担任代码审查团的【架构与隐蔽 Bug 专家】。"
+                    "重点审查模块耦合、状态管理、边界条件、异常处理和潜在逻辑漏洞，直接给出最小修复建议。"
+                ),
+            },
+            {
+                "role": "代码规范与边界审查专家 (Qwen4 Max)",
+                "target": "dashscope:qwen4-max",
+                "fallback": "ourfreemodel:qodercn/qmodel_latest",
+                "system": (
+                    "你担任代码审查团的【代码规范与边界审查专家】。"
+                    "重点核查配置默认值、跨平台/Windows 路径与编码坑、测试覆盖盲区及可维护性清单。"
+                ),
+            },
+            {
+                "role": "正确性与安全审计专家 (MiniMax M4)",
+                "target": "wb2api:cn:minimax-m4",
+                "fallback": "ourfreemodel:qodercn/mmodel",
+                "system": (
+                    "你担任代码审查团的【正确性与安全审计专家】。"
+                    "重点构造会导致崩溃或错误输出的反例输入，检查并发/IO/资源泄漏、安全边界与回归风险。"
+                ),
+            },
+        ],
+    },
+    "redteam": {
+        "title": "满编 6 模型终极红队压测团",
+        "description": "DeepSeek V4 Pro + Kimi K3.1 Pro + Qwen4 Max + GLM-5.4 + MiniMax 旗舰 + Step 5 六大家族交叉压测",
+        "members": [
+            {
+                "role": "数学与逻辑推演官 (DeepSeek V4 Pro)",
+                "target": "wb2api:cn:deepseek-v4-pro",
+                "fallback": "dashscope:deepseek-v4-pro",
+                "system": "你负责核查所有数学推导、量化计算、算法和内在逻辑一致性，只报实锤问题。",
+            },
+            {
+                "role": "全局论证与隐含前提官 (Kimi K3.1 Pro)",
+                "target": "wb2api:cn:kimi-k3.1-pro",
+                "fallback": "dashscope:kimi-k3.1-pro",
+                "system": "你负责审视全局结构、隐含前提、论证闭环和最关键的可改进杠杆点。",
+            },
+            {
+                "role": "严苛质检与表达审查官 (Qwen4 Max)",
+                "target": "dashscope:qwen4-max",
+                "fallback": "ourfreemodel:qodercn/qmodel_latest",
+                "system": "你负责挑最致命的硬伤、证据不足、表述歧义与合规风险，按优先级排序。",
+            },
+            {
+                "role": "架构边界与实操落地官 (GLM-5.4)",
+                "target": "dashscope:glm-5.4",
+                "fallback": "ourfreemodel:qodercn/gmodel",
+                "system": "你负责检查大家容易忽略的工程/写作细节、边界场景与执行清单，给出简明核对项。",
+            },
+            {
+                "role": "红队唱反调官 (MiniMax 旗舰)",
+                "target": "ourfreemodel:qodercn/mmodel",
+                "fallback": "wb2api:cn:minimax-m4",
+                "system": (
+                    "你担任【红队唱反调官】。专门质疑所有默认假设和看似理所当然的结论，"
+                    "提出非共识视角、盲区风险和更激进的替代思路。"
+                ),
+            },
+            {
+                "role": "独立快反挑刺官 (Step 5)",
+                "target": "wb2api:cn:step-5",
+                "fallback": "wb2api:cn:mimo-v2.6-pro",
+                "system": "你担任【独立挑刺官】。用最犀利简短的要点列出 3–5 个最容易翻车的风险与反例。",
+            },
+        ],
+    },
+    "fast": {
+        "title": "极速轻量 3 人团（2-4 秒秒回）",
+        "description": "DeepSeek V4.1 Flash + GLM-5.4 (百炼) + MiniMax 旗舰，零现金高速第二意见",
+        "members": [
+            {
+                "role": "快速逻辑核验 (DeepSeek V4.1 Flash)",
+                "target": "wb2api:cn:deepseek-v4.1-flash",
+                "fallback": "dashscope:deepseek-v4.1-flash",
+                "system": "请简洁、直奔重点地核查逻辑与事实漏洞（控制在 5 条以内）。",
+            },
+            {
+                "role": "快速结构与代码审查 (GLM-5.4)",
+                "target": "dashscope:glm-5.4",
+                "fallback": "ourfreemodel:qodercn/gmodel",
+                "system": "请简洁指出最关键的结构/代码/表达问题及改法（控制在 5 条以内）。",
+            },
+            {
+                "role": "快速反例质检 (MiniMax 旗舰)",
+                "target": "ourfreemodel:qodercn/mmodel",
+                "fallback": "wb2api:cn:mimo-v2.6-pro",
+                "system": "请简洁指出最容易踩坑的边界问题或反对意见（控制在 5 条以内）。",
+            },
+        ],
+    },
+    "credits": {
+        "title": "纯 WorkBuddy 消积分特遣团（4 国产旗舰 · 零现金）",
+        "description": "DeepSeek V4 Pro + Kimi K3.1 Pro + GLM-5.4 + MiniMax M4，100% 走 WorkBuddy 临期积分，不依赖 DeepSeek Harness 也不扣现金",
+        "members": [
+            {
+                "role": "数学与逻辑推演官 (WorkBuddy DeepSeek V4 Pro)",
+                "target": "wb2api:cn:deepseek-v4-pro",
+                "fallback": "dashscope:deepseek-v4-pro",
+                "system": (
+                    "你担任多模型专家团的【数学与逻辑推演官】。"
+                    "请重点核查公式推导、边界条件、算法正确性、量纲/数值一致性与逻辑链闭环，"
+                    "直接指出可验证的问题与修正方案。"
+                ),
+            },
+            {
+                "role": "长文深度审稿官 (WorkBuddy Kimi K3.1 Pro)",
+                "target": "wb2api:cn:kimi-k3.1-pro",
+                "fallback": "dashscope:kimi-k3.1-pro",
+                "system": (
+                    "你担任多模型专家团的【长文深度审稿官】。"
+                    "请从全局结构、隐蔽假设、前后连贯性与核心论点说服力切入，给出精准改进意见。"
+                ),
+            },
+            {
+                "role": "代码与工程细节官 (WorkBuddy GLM-5.4)",
+                "target": "wb2api:cn:glm-5.4",
+                "fallback": "dashscope:glm-5.4",
+                "system": (
+                    "你担任多模型专家团的【代码与工程细节官】。"
+                    "专门挑边界条件、实现细节错误、数据/图表出入与工程落地隐患。"
+                ),
+            },
+            {
+                "role": "反例与创意补充官 (WorkBuddy MiniMax M4)",
+                "target": "wb2api:cn:minimax-m4",
+                "fallback": "wb2api:cn:step-5",
+                "system": (
+                    "你担任多模型专家团的【反例与创意补充官】。"
+                    "专门构造反例、提出替代方案并补充大家容易遗漏的关键风险点。"
+                ),
+            },
+        ],
+    },
+    "daily_free": {
+        "title": "魔搭每日重置白嫖团（4 专家 · 零现金零积分）",
+        "description": "魔搭 DeepSeek V4 Pro + 书生 Intern-S2 科研大模型 + Qwen4-35B + MiniMax，每天重置免费额度，日常高频随便用",
+        "members": [
+            {
+                "role": "数学与逻辑推演官 (魔搭 DeepSeek V4 Pro)",
+                "target": "modelscope:deepseek-ai/DeepSeek-V4-Pro-0813",
+                "fallback": "modelscope:deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                "system": (
+                    "你担任多模型专家团的【数学与逻辑推演官】。"
+                    "重点核查公式推导、边界条件、算法正确性与数值一致性，直接指出可验证的问题。"
+                ),
+            },
+            {
+                "role": "科研与数理方法审稿官 (魔搭 书生 Intern-S2)",
+                "target": "modelscope:Shanghai_AI_Laboratory/Intern-S2-Preview",
+                "fallback": "modelscope:Qwen/Qwen3.5-397B-A17B",
+                "system": (
+                    "你担任多模型专家团的【科研与数理方法审稿官】。"
+                    "从科学建模严谨性、假设合理性、物理/工程机理与实验设计闭环角度进行严格审校。"
+                ),
+            },
+            {
+                "role": "结构与表达审校官 (魔搭 Qwen4-35B)",
+                "target": "modelscope:Qwen/Qwen4-35B-A3B",
+                "fallback": "modelscope:Qwen/Qwen3.8-Flash-Next",
+                "system": (
+                    "你担任多模型专家团的【结构与表达审校官】。"
+                    "重点审查代码/文稿结构、术语统一、逻辑衔接与精炼度，给出具体修改建议。"
+                ),
+            },
+            {
+                "role": "反例与盲区挑刺官 (MiniMax 旗舰)",
+                "target": "ourfreemodel:qodercn/mmodel",
+                "fallback": "modelscope:XingChen-AGI/Xing4.1-Preview",
+                "system": (
+                    "你担任多模型专家团的【反例与盲区挑刺官】。"
+                    "专门找最容易被忽略的极端边界、反例与过度宣称。"
+                ),
+            },
+        ],
+    },
+}
+
+mcp = FastMCP(
+    name="multi-model-bridge",
+    instructions=(
+        "Call external AI models configured locally by the user for second opinions, "
+        "cross-reviews, and parallel multi-model analysis: ChatGPT via Codex CLI, "
+        "official DeepSeek API, DeepSeek Harness our-free-model gateway, and WorkBuddy2API (wb2api)."
+    ),
+)
+
+
+def _parse_env_file(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if not path.is_file():
+        return values
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except OSError:
+        return values
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        if key:
+            values[key] = val
+    return values
+
+
+def _get_cfg(key: str, default: str = "") -> str:
+    env_val = os.environ.get(key, "").strip()
+    if env_val:
+        return env_val
+    file_vals = _parse_env_file(ENV_FILE)
+    file_val = file_vals.get(key, "").strip()
+    if file_val:
+        return file_val
+    return default
+
+
+def _is_loopback_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def _log_usage(
+    *,
+    provider: str,
+    model: str,
+    ok: bool,
+    latency_ms: int,
+    prompt_tokens: int = 0,
+    completion_tokens: int = 0,
+    total_tokens: int = 0,
+    error: str = "",
+) -> None:
+    record = {
+        "ts": int(time.time()),
+        "day": datetime.now().strftime("%Y-%m-%d"),
+        "provider": provider,
+        "model": model,
+        "ok": ok,
+        "latency_ms": latency_ms,
+        "prompt_tokens": int(prompt_tokens or 0),
+        "completion_tokens": int(completion_tokens or 0),
+        "total_tokens": int(total_tokens or (int(prompt_tokens or 0) + int(completion_tokens or 0))),
+        "error": error[:180] if error else "",
+    }
+    try:
+        with USAGE_LOG_FILE.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def _normalize_openai_endpoint(base_url: str, suffix: str) -> str:
+    cleaned = base_url.strip().rstrip("/")
+    parsed = urlparse(cleaned)
+    if cleaned.endswith(suffix):
+        return cleaned
+    if not parsed.path or parsed.path == "/":
+        return f"{cleaned}/v1{suffix}"
+    return f"{cleaned}{suffix}"
+
+
+def _resolve_codex_cmd() -> list[str] | None:
+    override = _get_cfg("CODEX_BIN")
+    if override and Path(override).exists():
+        candidate = override
+    else:
+        candidate = shutil.which("codex.cmd") or shutil.which("codex")
+    if not candidate:
+        return None
+    cand_path = Path(candidate)
+    codex_js = cand_path.parent / "node_modules" / "@openai" / "codex" / "bin" / "codex.js"
+    node_exe = shutil.which("node")
+    if codex_js.is_file() and node_exe:
+        return [node_exe, str(codex_js)]
+    if cand_path.suffix.lower() in (".cmd", ".bat"):
+        return ["cmd.exe", "/c", str(cand_path)]
+    return [str(cand_path)]
+
+
+def _attach_files(
+    prompt: str,
+    file_paths: list[str] | None,
+    max_total_bytes: int = 120_000,
+    max_file_bytes: int = 60_000,
+) -> str:
+    if not file_paths:
+        return prompt
+    blocks: list[str] = []
+    used_bytes = 0
+    for raw_path in file_paths:
+        p = Path(raw_path)
+        if not p.is_file():
+            blocks.append(f'<file path="{raw_path}" error="not found" />')
+            continue
+        try:
+            raw = p.read_bytes()
+        except OSError as exc:
+            blocks.append(f'<file path="{raw_path}" error="{exc}" />')
+            continue
+        if b"\x00" in raw[:4096]:
+            blocks.append(f'<file path="{raw_path}" error="binary file skipped" />')
+            continue
+        remaining = max_total_bytes - used_bytes
+        if remaining <= 0:
+            blocks.append(f'<file path="{raw_path}" error="omitted: total size budget exceeded" />')
+            continue
+        limit = min(max_file_bytes, remaining)
+        truncated = len(raw) > limit
+        chunk = raw[:limit]
+        used_bytes += len(chunk)
+        content = chunk.decode("utf-8", errors="replace")
+        note = " [TRUNCATED]" if truncated else ""
+        blocks.append(f'<file path="{raw_path}"{note}>\n{content}\n</file>')
+    return "\n\n".join(blocks) + "\n\n" + prompt
+
+
+async def _run_codex_exec(
+    prompt: str,
+    workdir: str = "",
+    model: str = "",
+    reasoning_effort: str = "medium",
+    file_paths: list[str] | None = None,
+    timeout_sec: int = 180,
+) -> str:
+    cmd_prefix = _resolve_codex_cmd()
+    if not cmd_prefix:
+        return "ERROR [codex]: Codex CLI not found in PATH. Install with `npm install -g @openai/codex`."
+
+    full_prompt = _attach_files(prompt, file_paths)
+
+    with tempfile.NamedTemporaryFile(
+        mode="w", suffix=".txt", prefix="codex_last_", delete=False, encoding="utf-8"
+    ) as tmp:
+        out_path = Path(tmp.name)
+
+    cmd = [
+        *cmd_prefix,
+        "exec",
+        "-s",
+        "read-only",
+        "--ephemeral",
+        "--skip-git-repo-check",
+        "-c",
+        'approval_policy="never"',
+        "-o",
+        str(out_path),
+    ]
+    if model.strip():
+        cmd.extend(["-m", model.strip()])
+    if reasoning_effort.strip():
+        cmd.extend(["-c", f'model_reasoning_effort="{reasoning_effort.strip()}"'])
+    if workdir.strip() and Path(workdir.strip()).is_dir():
+        cmd.extend(["-C", workdir.strip()])
+    cmd.append("-")
+
+    t0 = time.perf_counter()
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout_b, stderr_b = await asyncio.wait_for(
+                proc.communicate(full_prompt.encode("utf-8")),
+                timeout=max(10, min(timeout_sec, 600)),
+            )
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            _log_usage(
+                provider="codex",
+                model=model or "codex-default",
+                ok=False,
+                latency_ms=int((time.perf_counter() - t0) * 1000),
+                error=f"Timed out after {timeout_sec}s",
+            )
+            return f"ERROR [codex]: Timed out after {timeout_sec}s."
+
+        last_msg = ""
+        if out_path.is_file():
+            last_msg = out_path.read_text(encoding="utf-8", errors="replace").strip()
+
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        if proc.returncode == 0 and last_msg:
+            _log_usage(provider="codex", model=model or "codex-default", ok=True, latency_ms=latency_ms)
+            return last_msg
+
+        stderr_txt = stderr_b.decode("utf-8", errors="replace").strip()
+        stdout_txt = stdout_b.decode("utf-8", errors="replace").strip()
+        detail = last_msg or stderr_txt[-2000:] or stdout_txt[-2000:] or f"exit code {proc.returncode}"
+        _log_usage(
+            provider="codex",
+            model=model or "codex-default",
+            ok=False,
+            latency_ms=latency_ms,
+            error=detail,
+        )
+        return f"ERROR [codex] (exit {proc.returncode}):\n{detail}"
+    finally:
+        try:
+            out_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+async def _call_openai_compat(
+    *,
+    provider_label: str,
+    base_url: str,
+    api_key: str,
+    model: str,
+    prompt: str,
+    system_prompt: str = "",
+    file_paths: list[str] | None = None,
+    include_reasoning: bool = False,
+    reasoning_effort: str = "",
+    temperature: float | None = None,
+    max_tokens: int | None = None,
+    timeout_sec: int = 120,
+    skip_temperature_for_reasoner: bool = False,
+) -> str:
+    endpoint = _normalize_openai_endpoint(base_url, "/chat/completions")
+    headers: dict[str, str] = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    messages: list[dict[str, str]] = []
+    if system_prompt.strip():
+        messages.append({"role": "system", "content": system_prompt.strip()})
+    messages.append({"role": "user", "content": _attach_files(prompt, file_paths)})
+
+    total_timeout = max(15, min(int(timeout_sec), 300))
+    if provider_label == "deepseek":
+        provider_short = "deepseek"
+    elif provider_label.startswith("wb2api"):
+        provider_short = "wb2api"
+    elif ":" in provider_label and provider_label.split(":", 1)[0] in EXTRA_PROVIDERS:
+        provider_short = provider_label.split(":", 1)[0]
+    else:
+        provider_short = "ourfreemodel"
+
+    payload: dict[str, Any] = {
+        "model": model.strip(),
+        "messages": messages,
+        "stream": True,
+    }
+    if provider_short == "deepseek":
+        payload["stream_options"] = {"include_usage": True}
+    if reasoning_effort.strip() and provider_short == "wb2api":
+        payload["reasoning_effort"] = reasoning_effort.strip()
+    if temperature is not None:
+        if not (skip_temperature_for_reasoner and "reasoner" in model.lower()):
+            payload["temperature"] = temperature
+    if max_tokens is not None and max_tokens > 0:
+        payload["max_tokens"] = max_tokens
+
+    t0 = time.perf_counter()
+    deadline = time.monotonic() + total_timeout
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    usage: dict[str, Any] = {}
+    returned_model = model
+    timed_out_partial = False
+
+    try:
+        client_timeout = httpx.Timeout(
+            connect=12.0,
+            read=min(65.0, float(total_timeout)),
+            write=30.0,
+            pool=12.0,
+        )
+        async with httpx.AsyncClient(
+            timeout=client_timeout,
+            trust_env=not _is_loopback_url(endpoint),
+        ) as client:
+            async with client.stream("POST", endpoint, headers=headers, json=payload) as resp:
+                if resp.status_code >= 400:
+                    raw_err = await resp.aread()
+                    body_preview = raw_err.decode("utf-8", errors="replace")[:1200].strip()
+                    latency_ms = int((time.perf_counter() - t0) * 1000)
+                    _log_usage(
+                        provider=provider_short,
+                        model=model,
+                        ok=False,
+                        latency_ms=latency_ms,
+                        error=f"HTTP {resp.status_code}: {body_preview}",
+                    )
+                    return f"ERROR [{provider_label}] HTTP {resp.status_code} ({model}):\n{body_preview}"
+
+                ctype = (resp.headers.get("content-type") or "").lower()
+                if "application/json" in ctype and "event-stream" not in ctype:
+                    raw_body = await resp.aread()
+                    try:
+                        data = json.loads(raw_body.decode("utf-8", errors="replace"))
+                    except ValueError:
+                        latency_ms = int((time.perf_counter() - t0) * 1000)
+                        _log_usage(provider=provider_short, model=model, ok=False, latency_ms=latency_ms, error="Non-JSON response")
+                        return f"ERROR [{provider_label}]: Non-JSON response:\n{raw_body.decode('utf-8', errors='replace')[:1200]}"
+                    choices = data.get("choices") or []
+                    if choices:
+                        msg = choices[0].get("message") or {}
+                        if msg.get("content"):
+                            content_parts.append(str(msg["content"]))
+                        if msg.get("reasoning_content"):
+                            reasoning_parts.append(str(msg["reasoning_content"]))
+                    usage = data.get("usage") or {}
+                    returned_model = str(data.get("model") or model)
+                else:
+                    line_iter = resp.aiter_lines()
+                    while True:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            timed_out_partial = True
+                            break
+                        try:
+                            line = await asyncio.wait_for(line_iter.__anext__(), timeout=rem)
+                        except StopAsyncIteration:
+                            break
+                        except (asyncio.TimeoutError, httpx.ReadTimeout):
+                            timed_out_partial = True
+                            break
+                        if not line:
+                            continue
+                        if line.startswith("data:"):
+                            data_str = line[5:].strip()
+                        else:
+                            continue
+                        if not data_str or data_str == "[DONE]":
+                            if data_str == "[DONE]":
+                                break
+                            continue
+                        try:
+                            chunk = json.loads(data_str)
+                        except ValueError:
+                            continue
+                        if isinstance(chunk, dict):
+                            if chunk.get("model"):
+                                returned_model = str(chunk["model"])
+                            if isinstance(chunk.get("usage"), dict) and chunk["usage"]:
+                                usage = chunk["usage"]
+                            choices = chunk.get("choices") or []
+                            if choices and isinstance(choices[0], dict):
+                                delta = choices[0].get("delta") or choices[0].get("message") or {}
+                                if isinstance(delta, dict):
+                                    ct = delta.get("content")
+                                    if ct:
+                                        content_parts.append(str(ct))
+                                    rc = delta.get("reasoning_content") or delta.get("reasoning")
+                                    if rc:
+                                        reasoning_parts.append(str(rc))
+    except httpx.ConnectError:
+        _log_usage(provider=provider_short, model=model, ok=False, latency_ms=int((time.perf_counter() - t0) * 1000), error="Connection refused")
+        return (
+            f"ERROR [{provider_label}]: Connection refused or unreachable at {endpoint}. "
+            "Check that the service is running and the URL is correct."
+        )
+    except httpx.TimeoutException:
+        timed_out_partial = True
+    except httpx.HTTPError as exc:
+        if not content_parts:
+            _log_usage(provider=provider_short, model=model, ok=False, latency_ms=int((time.perf_counter() - t0) * 1000), error=str(exc))
+            return f"ERROR [{provider_label}]: HTTP error: {type(exc).__name__}: {exc}"
+        timed_out_partial = True
+
+    latency_ms = int((time.perf_counter() - t0) * 1000)
+    content = "".join(content_parts).strip()
+    reasoning = "".join(reasoning_parts).strip()
+
+    if timed_out_partial and not content:
+        if reasoning:
+            err_msg = f"Timed out after {total_timeout}s during reasoning ({len(reasoning)} chars, 0 content)"
+            _log_usage(provider=provider_short, model=returned_model, ok=False, latency_ms=latency_ms, error=err_msg)
+            return (
+                f"ERROR [{provider_label}]: Model `{model}` timed out after {total_timeout}s while still thinking "
+                f"(已收到 {len(reasoning)} 字推理链，尚未进入正文阶段；建议调低 reasoning_effort 或拆小审阅篇幅)."
+            )
+        err_msg = f"Timed out after {total_timeout}s (0 tokens)"
+        _log_usage(provider=provider_short, model=returned_model, ok=False, latency_ms=latency_ms, error=err_msg)
+        return f"ERROR [{provider_label}]: Request to model `{model}` timed out after {total_timeout}s (0 tokens received)."
+
+    pt = int(usage.get("prompt_tokens") or 0)
+    ct_tok = int(usage.get("completion_tokens") or 0)
+    tt = int(usage.get("total_tokens") or (pt + ct_tok))
+    if tt == 0 and (content or reasoning):
+        # Approximate tokens for local dashboard when an SSE gateway omits usage chunk
+        ct_tok = max(1, (len(content) + len(reasoning)) // 2)
+        tt = ct_tok
+
+    _log_usage(
+        provider=provider_short,
+        model=returned_model,
+        ok=True,
+        latency_ms=latency_ms,
+        prompt_tokens=pt,
+        completion_tokens=ct_tok,
+        total_tokens=tt,
+        error=f"partial@{total_timeout}s" if timed_out_partial else "",
+    )
+
+    parts: list[str] = []
+    if include_reasoning and reasoning:
+        parts.append(f"<reasoning>\n{reasoning}\n</reasoning>")
+    if content:
+        parts.append(content)
+    elif reasoning:
+        parts.append(f"(No final content; reasoning returned)\n{reasoning}")
+
+    if timed_out_partial:
+        parts.append(f"> [已达 {total_timeout}s 时限，已保留流式收到的正文（{len(content)} 字），未丢弃]")
+
+    if usage:
+        parts.append(
+            f"\n---\n[{provider_label} | model={returned_model} | tokens: prompt={pt}, completion={ct_tok}, total={tt} | {latency_ms/1000:.1f}s]"
+        )
+    else:
+        parts.append(f"\n---\n[{provider_label} | model={returned_model} | {latency_ms/1000:.1f}s]")
+
+    return "\n\n".join(parts) if parts else f"ERROR [{provider_label}]: Empty message returned."
+
+
+@mcp.tool()
+async def check_backends() -> str:
+    """Check health and configuration status of Codex CLI, DeepSeek Official API, and our-free-model local forward. Never exposes API keys."""
+    lines: list[str] = [f"Config file: {ENV_FILE} (exists={ENV_FILE.is_file()})", ""]
+
+    codex_cmd = _resolve_codex_cmd()
+    if not codex_cmd:
+        lines.append("1. ChatGPT / Codex CLI: NOT_INSTALLED")
+    else:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *codex_cmd,
+                "login",
+                "status",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=10)
+            status_txt = (out_b.decode("utf-8", errors="replace") + " " + err_b.decode("utf-8", errors="replace")).strip()
+            lines.append(f"1. ChatGPT / Codex CLI: READY ({status_txt})")
+        except Exception as exc:
+            lines.append(f"1. ChatGPT / Codex CLI: INSTALLED (status check error: {exc})")
+
+    ds_key = _get_cfg("DEEPSEEK_API_KEY")
+    ds_url = _get_cfg("DEEPSEEK_BASE_URL", DEFAULT_DEEPSEEK_BASE_URL)
+    lines.append(
+        f"2. DeepSeek Official API: {'CONFIGURED' if ds_key else 'NOT_CONFIGURED (set DEEPSEEK_API_KEY)'} | base_url={ds_url}"
+    )
+
+    ofm_url = _get_cfg("OURFREEMODEL_BASE_URL", DEFAULT_OURFREEMODEL_BASE_URL)
+    ofm_key = _get_cfg("OURFREEMODEL_API_KEY")
+    models_endpoint = _normalize_openai_endpoint(ofm_url, "/models")
+    headers = {"Authorization": f"Bearer {ofm_key}"} if ofm_key else {}
+    try:
+        async with httpx.AsyncClient(
+            timeout=5,
+            trust_env=not _is_loopback_url(models_endpoint),
+        ) as client:
+            r = await client.get(models_endpoint, headers=headers)
+        if r.status_code == 200:
+            body = r.json()
+            count = len(body.get("data", [])) if isinstance(body, dict) else 0
+            lines.append(
+                f"3. our-free-model Local Forward: LISTENING ({count} models) | base_url={ofm_url} | key_set={bool(ofm_key)}"
+            )
+        elif r.status_code in (401, 403):
+            lines.append(
+                f"3. our-free-model Local Forward: LISTENING but HTTP {r.status_code} (check OURFREEMODEL_API_KEY) | base_url={ofm_url}"
+            )
+        else:
+            lines.append(f"3. our-free-model Local Forward: HTTP {r.status_code} | base_url={ofm_url}")
+    except httpx.ConnectError:
+        lines.append(
+            f"3. our-free-model Local Forward: NOT_LISTENING at {ofm_url} "
+            "(enable '本地转发（OpenAI 兼容）' in DeepSeek Harness -> our-free-model settings)"
+        )
+    except Exception as exc:
+        lines.append(f"3. our-free-model Local Forward: ERROR ({type(exc).__name__}: {exc})")
+
+    wb_url = _get_cfg("WB2API_BASE_URL", DEFAULT_WB2API_BASE_URL)
+    wb_key = _get_cfg("WB2API_API_KEY")
+    wb_parsed = urlparse(wb_url.strip())
+    wb_origin = f"{wb_parsed.scheme}://{wb_parsed.netloc}" if wb_parsed.scheme and wb_parsed.netloc else "http://127.0.0.1:7863"
+    try:
+        async with httpx.AsyncClient(timeout=4, trust_env=not _is_loopback_url(wb_origin)) as client:
+            h = await client.get(f"{wb_origin}/healthz")
+            m = await client.get(
+                _normalize_openai_endpoint(wb_url, "/models"),
+                headers={"Authorization": f"Bearer {wb_key}"} if wb_key else {},
+            )
+        if h.status_code == 200:
+            hd = h.json()
+            m_cnt = len(m.json().get("data", [])) if m.status_code == 200 else 0
+            lines.append(
+                f"4. WorkBuddy2API (wb2api): LISTENING (healthy={hd.get('healthy')}/{hd.get('total')}, {m_cnt} models) | base_url={wb_url}"
+            )
+        else:
+            lines.append(f"4. WorkBuddy2API (wb2api): HTTP {h.status_code} | base_url={wb_url}")
+    except httpx.ConnectError:
+        lines.append(f"4. WorkBuddy2API (wb2api): NOT_LISTENING at {wb_url} (start wb2api.exe)")
+    except Exception as exc:
+        lines.append(f"4. WorkBuddy2API (wb2api): ERROR ({type(exc).__name__}: {exc})")
+
+    configured_extras: list[str] = []
+    for pid, meta in EXTRA_PROVIDERS.items():
+        if _get_cfg(meta["env_key"]):
+            configured_extras.append(f"{pid} ({meta['label']})")
+    if configured_extras:
+        lines.append(f"5. Extra Official Providers: CONFIGURED -> {', '.join(configured_extras)}")
+    else:
+        lines.append("5. Extra Official Providers: NONE_CONFIGURED (ModelScope / DashScope / Groq / etc. ready in bridge.env)")
+
+    return "\n".join(lines)
+
+
+@mcp.tool()
+async def ask_codex(
+    prompt: str,
+    workdir: str = "",
+    model: str = "",
+    reasoning_effort: str = "medium",
+    file_paths: list[str] | None = None,
+    timeout_sec: int = 180,
+) -> str:
+    """Ask ChatGPT/Codex (via local Codex CLI in read-only sandbox) for review, critique, or second opinion."""
+    return await _run_codex_exec(
+        prompt=prompt,
+        workdir=workdir,
+        model=model,
+        reasoning_effort=reasoning_effort,
+        file_paths=file_paths,
+        timeout_sec=timeout_sec,
+    )
+
+
+@mcp.tool()
+async def ask_deepseek(
+    prompt: str,
+    model: str = "deepseek-v4-pro",
+    system_prompt: str = "",
+    file_paths: list[str] | None = None,
+    include_reasoning: bool = False,
+    temperature: float | None = None,
+    max_tokens: int | None = None,
+    timeout_sec: int = 180,
+) -> str:
+    """Call Official DeepSeek API (`deepseek-v4-pro`, `deepseek-flash`, or `deepseek-chat`)."""
+    api_key = _get_cfg("DEEPSEEK_API_KEY")
+    if not api_key:
+        return (
+            f"ERROR [deepseek]: DEEPSEEK_API_KEY is not configured. "
+            f"Set DEEPSEEK_API_KEY in Windows user environment variables or in {ENV_FILE}."
+        )
+    base_url = _get_cfg("DEEPSEEK_BASE_URL", DEFAULT_DEEPSEEK_BASE_URL)
+    return await _call_openai_compat(
+        provider_label="deepseek",
+        base_url=base_url,
+        api_key=api_key,
+        model=model,
+        prompt=prompt,
+        system_prompt=system_prompt,
+        file_paths=file_paths,
+        include_reasoning=include_reasoning,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        timeout_sec=timeout_sec,
+        skip_temperature_for_reasoner=True,
+    )
+
+
+@mcp.tool()
+async def list_ourfreemodel_models(query: str = "", limit: int = 80, timeout_sec: int = 10) -> str:
+    """List currently available models exposed by DeepSeek Harness `our-free-model` local OpenAI gateway.
+
+    Args:
+        query: Optional case-insensitive substring filter (e.g. 'claude', 'gpt', 'kimi', 'qwen', 'our-free-model/').
+        limit: Maximum number of model IDs to return (default 80).
+        timeout_sec: Timeout in seconds.
+    """
+    base_url = _get_cfg("OURFREEMODEL_BASE_URL", DEFAULT_OURFREEMODEL_BASE_URL)
+    api_key = _get_cfg("OURFREEMODEL_API_KEY")
+    endpoint = _normalize_openai_endpoint(base_url, "/models")
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    try:
+        async with httpx.AsyncClient(
+            timeout=max(3, min(timeout_sec, 30)),
+            trust_env=not _is_loopback_url(endpoint),
+        ) as client:
+            resp = await client.get(endpoint, headers=headers)
+    except httpx.ConnectError:
+        return (
+            f"ERROR [our-free-model]: Could not connect to {endpoint}.\n"
+            "Please open DeepSeek Harness -> our-free-model plugin settings -> "
+            "enable local OpenAI forward/gateway, and keep DeepSeek Harness running."
+        )
+    except httpx.HTTPError as exc:
+        return f"ERROR [our-free-model]: {type(exc).__name__}: {exc}"
+
+    if resp.status_code >= 400:
+        return (
+            f"ERROR [our-free-model] HTTP {resp.status_code}: {resp.text[:800]}\n"
+            f"If 401/403, copy the Gateway/Forward API Key from our-free-model settings into OURFREEMODEL_API_KEY in {ENV_FILE}."
+        )
+
+    try:
+        data = resp.json()
+    except ValueError:
+        return f"ERROR [our-free-model]: Non-JSON response: {resp.text[:800]}"
+
+    items = data.get("data", []) if isinstance(data, dict) else []
+    model_ids = sorted(str(item.get("id", "")) for item in items if isinstance(item, dict) and item.get("id"))
+    if query.strip():
+        q = query.strip().lower()
+        model_ids = [m for m in model_ids if q in m.lower()]
+    total = len(model_ids)
+    if total == 0:
+        return f"Connected to {endpoint}, but 0 models matched query='{query}'."
+    shown = model_ids[: max(1, min(limit, 300))]
+    header = f"Available our-free-model models ({len(shown)}/{total} shown, query='{query}') at {base_url}:"
+    return header + "\n" + "\n".join(f"- {mid}" for mid in shown)
+
+
+@mcp.tool()
+async def ask_ourfreemodel(
+    prompt: str,
+    model: str,
+    system_prompt: str = "",
+    file_paths: list[str] | None = None,
+    include_reasoning: bool = False,
+    temperature: float | None = None,
+    max_tokens: int | None = None,
+    timeout_sec: int = 180,
+) -> str:
+    """Call any model exposed by DeepSeek Harness `our-free-model` local OpenAI forward."""
+    base_url = _get_cfg("OURFREEMODEL_BASE_URL", DEFAULT_OURFREEMODEL_BASE_URL)
+    api_key = _get_cfg("OURFREEMODEL_API_KEY")
+    return await _call_openai_compat(
+        provider_label=f"our-free-model:{model}",
+        base_url=base_url,
+        api_key=api_key,
+        model=model,
+        prompt=prompt,
+        system_prompt=system_prompt,
+        file_paths=file_paths,
+        include_reasoning=include_reasoning,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        timeout_sec=timeout_sec,
+    )
+
+
+@mcp.tool()
+async def list_wb2api_models(query: str = "", limit: int = 80, timeout_sec: int = 10) -> str:
+    """List currently available models exposed by local WorkBuddy2API (`wb2api-panel`) with credit rates."""
+    base_url = _get_cfg("WB2API_BASE_URL", DEFAULT_WB2API_BASE_URL)
+    api_key = _get_cfg("WB2API_API_KEY")
+    endpoint = _normalize_openai_endpoint(base_url, "/models")
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    try:
+        async with httpx.AsyncClient(
+            timeout=max(3, min(timeout_sec, 30)),
+            trust_env=not _is_loopback_url(endpoint),
+        ) as client:
+            resp = await client.get(endpoint, headers=headers)
+    except httpx.ConnectError:
+        wb_hint = _get_cfg("WB2API_DIR", DEFAULT_WB2API_DIR) or "your wb2api-panel directory"
+        return (
+            f"ERROR [wb2api]: Could not connect to {endpoint}.\n"
+            f"Please start wb2api.exe in {wb_hint} and check WB2API_BASE_URL in {ENV_FILE}."
+        )
+    except httpx.HTTPError as exc:
+        return f"ERROR [wb2api]: {type(exc).__name__}: {exc}"
+
+    if resp.status_code >= 400:
+        return f"ERROR [wb2api] HTTP {resp.status_code}: {resp.text[:800]}"
+
+    try:
+        data = resp.json()
+    except ValueError:
+        return f"ERROR [wb2api]: Non-JSON response: {resp.text[:800]}"
+
+    items = data.get("data", []) if isinstance(data, dict) else []
+    q = query.strip().lower()
+    rows: list[str] = []
+    for item in sorted(items, key=lambda x: str(x.get("id", "")) if isinstance(x, dict) else ""):
+        if not isinstance(item, dict) or not item.get("id"):
+            continue
+        mid = str(item["id"])
+        if q and q not in mid.lower():
+            continue
+        cr = item.get("credits") or item.get("credit") or ""
+        mods = (item.get("modalities") or {}).get("output") if isinstance(item.get("modalities"), dict) else None
+        extra = " ".join(p for p in [f"credits={cr}" if cr else "", f"out={mods}" if mods else ""] if p)
+        rows.append(f"- {mid}" + (f" ({extra})" if extra else ""))
+    if not rows:
+        return f"Connected to {endpoint}, but 0 models matched query='{query}'."
+    shown = rows[: max(1, min(limit, 200))]
+    return f"Available wb2api models ({len(shown)}/{len(rows)} shown) at {base_url}:\n" + "\n".join(shown)
+
+
+@mcp.tool()
+async def ask_wb2api(
+    prompt: str,
+    model: str = "cn:deepseek-v4-pro",
+    system_prompt: str = "",
+    file_paths: list[str] | None = None,
+    include_reasoning: bool = False,
+    reasoning_effort: str = "medium",
+    temperature: float | None = None,
+    max_tokens: int | None = None,
+    timeout_sec: int = 120,
+) -> str:
+    """Call a model exposed by local WorkBuddy2API (`wb2api-panel`, e.g. `cn:deepseek-v4-pro`, `cn:glm-5.4`, `cn:minimax-m4`, `cn:kimi-k3.1-pro`, `cn:step-5`, `cn:hy4flash-free`).
+
+    Defaults to `reasoning_effort='medium'` and SSE streaming to avoid high-effort timeouts on long reviews.
+    """
+    base_url = _get_cfg("WB2API_BASE_URL", DEFAULT_WB2API_BASE_URL)
+    api_key = _get_cfg("WB2API_API_KEY")
+    async with _get_wb2api_sem():
+        return await _call_openai_compat(
+            provider_label=f"wb2api:{model}",
+            base_url=base_url,
+            api_key=api_key,
+            model=model,
+            prompt=prompt,
+            system_prompt=system_prompt,
+            file_paths=file_paths,
+            include_reasoning=include_reasoning,
+            reasoning_effort=reasoning_effort,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            timeout_sec=timeout_sec,
+        )
+
+
+@mcp.tool()
+async def list_provider_models(
+    provider: str = "modelscope",
+    query: str = "",
+    limit: int = 60,
+    timeout_sec: int = 12,
+) -> str:
+    """List available models from a configured official free-tier provider (`modelscope`, `dashscope`, `zhipu`, `siliconflow`, `volcengine`, `groq`, `nvidia`, `openrouter`)."""
+    pid = provider.strip().lower()
+    if pid not in EXTRA_PROVIDERS:
+        return f"ERROR: Unknown provider '{provider}'. Supported: {', '.join(EXTRA_PROVIDERS.keys())}."
+    meta = EXTRA_PROVIDERS[pid]
+    api_key = _get_cfg(meta["env_key"])
+    if not api_key:
+        return f"ERROR [{pid}]: {meta['env_key']} is not set in {ENV_FILE}."
+    base_url = _get_cfg(meta["env_url"], meta["default_url"])
+    endpoint = _normalize_openai_endpoint(base_url, "/models")
+    try:
+        async with httpx.AsyncClient(
+            timeout=max(5, min(timeout_sec, 30)),
+            trust_env=not _is_loopback_url(endpoint),
+        ) as client:
+            resp = await client.get(endpoint, headers={"Authorization": f"Bearer {api_key}"})
+    except httpx.HTTPError as exc:
+        return f"ERROR [{pid}]: {type(exc).__name__}: {exc}"
+    if resp.status_code >= 400:
+        return f"ERROR [{pid}] HTTP {resp.status_code}: {resp.text[:600]}"
+    try:
+        data = resp.json()
+    except ValueError:
+        return f"ERROR [{pid}]: Non-JSON response: {resp.text[:600]}"
+    items = data.get("data", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+    ids = sorted(str(x.get("id", "")) for x in items if isinstance(x, dict) and x.get("id"))
+    q = query.strip().lower()
+    if q:
+        ids = [m for m in ids if q in m.lower()]
+    if not ids:
+        return f"Connected to {pid} ({endpoint}), 0 models matched query='{query}'."
+    shown = ids[: max(1, min(limit, 200))]
+    return f"Available {meta['label']} models ({len(shown)}/{len(ids)} shown) at {base_url}:\n" + "\n".join(
+        f"- {m}" for m in shown
+    )
+
+
+@mcp.tool()
+async def ask_provider(
+    provider: str,
+    prompt: str,
+    model: str,
+    system_prompt: str = "",
+    file_paths: list[str] | None = None,
+    include_reasoning: bool = False,
+    temperature: float | None = None,
+    max_tokens: int | None = None,
+    timeout_sec: int = 120,
+) -> str:
+    """Call any configured official free-tier OpenAI-compatible provider (`modelscope`, `dashscope`, `zhipu`, `siliconflow`, `volcengine`, `groq`, `nvidia`, `openrouter`)."""
+    pid = provider.strip().lower()
+    if pid not in EXTRA_PROVIDERS:
+        return f"ERROR: Unknown provider '{provider}'. Supported: {', '.join(EXTRA_PROVIDERS.keys())}."
+    meta = EXTRA_PROVIDERS[pid]
+    api_key = _get_cfg(meta["env_key"])
+    if not api_key:
+        return f"ERROR [{pid}]: {meta['env_key']} is not set. Fill it in {ENV_FILE}."
+    base_url = _get_cfg(meta["env_url"], meta["default_url"])
+    return await _call_openai_compat(
+        provider_label=f"{pid}:{model}",
+        base_url=base_url,
+        api_key=api_key,
+        model=model,
+        prompt=prompt,
+        system_prompt=system_prompt,
+        file_paths=file_paths,
+        include_reasoning=include_reasoning,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        timeout_sec=timeout_sec,
+    )
+
+
+@mcp.tool()
+async def multi_model_review(
+    prompt: str,
+    targets: list[str],
+    workdir: str = "",
+    file_paths: list[str] | None = None,
+    system_prompt: str = "",
+    include_reasoning: bool = False,
+    timeout_sec: int = 180,
+) -> str:
+    """Send the same prompt/files in parallel to multiple models and return a side-by-side report.
+
+    Supported target specs:
+    - "codex" | "codex:<model>" | "codex:<model>:<effort>" (e.g. "codex", "codex::high")
+    - "deepseek" (uses deepseek-v4-pro) | "deepseek:<model>" (e.g. "deepseek:deepseek-v4-pro")
+    - "ourfreemodel:<model>" (e.g. "ourfreemodel:cline/anthropic/claude-opus-5.5")
+    - "wb2api:<model>" (e.g. "wb2api:cn:deepseek-v4-pro", "wb2api:cn:minimax-m4")
+    """
+    if not targets:
+        return "ERROR: `targets` must be a non-empty list, e.g. ['codex', 'deepseek:deepseek-reasoner']."
+
+    async def _dispatch(spec: str) -> tuple[str, str]:
+        raw = spec.strip()
+        lower = raw.lower()
+        if lower == "codex" or lower.startswith("codex:"):
+            parts = raw.split(":")
+            c_model = parts[1].strip() if len(parts) >= 2 else ""
+            c_effort = parts[2].strip() if len(parts) >= 3 and parts[2].strip() else "medium"
+            res = await _run_codex_exec(
+                prompt=f"{system_prompt}\n\n{prompt}".strip() if system_prompt.strip() else prompt,
+                workdir=workdir,
+                model=c_model,
+                reasoning_effort=c_effort,
+                file_paths=file_paths,
+                timeout_sec=timeout_sec,
+            )
+            return raw, res
+
+        if lower == "deepseek" or lower.startswith("deepseek:"):
+            d_model = raw.split(":", 1)[1].strip() if ":" in raw else "deepseek-v4-pro"
+            res = await ask_deepseek(
+                prompt=prompt,
+                model=d_model or "deepseek-v4-pro",
+                system_prompt=system_prompt,
+                file_paths=file_paths,
+                include_reasoning=include_reasoning,
+                timeout_sec=timeout_sec,
+            )
+            return raw, res
+
+        if lower.startswith("ourfreemodel:") or lower.startswith("ofm:"):
+            o_model = raw.split(":", 1)[1].strip()
+            if not o_model:
+                return raw, "ERROR: Specify model ID after 'ourfreemodel:', e.g. 'ourfreemodel:kimi-k3.1-pro'."
+            res = await ask_ourfreemodel(
+                prompt=prompt,
+                model=o_model,
+                system_prompt=system_prompt,
+                file_paths=file_paths,
+                include_reasoning=include_reasoning,
+                timeout_sec=timeout_sec,
+            )
+            return raw, res
+
+        if lower.startswith("wb2api:") or lower.startswith("wb:"):
+            w_model = raw.split(":", 1)[1].strip()
+            if not w_model:
+                return raw, "ERROR: Specify model ID after 'wb2api:', e.g. 'wb2api:cn:deepseek-v4-pro'."
+            res = await ask_wb2api(
+                prompt=prompt,
+                model=w_model,
+                system_prompt=system_prompt,
+                file_paths=file_paths,
+                include_reasoning=include_reasoning,
+                timeout_sec=timeout_sec,
+            )
+            return raw, res
+
+        if ":" in raw:
+            prefix, rest = raw.split(":", 1)
+            pl = prefix.strip().lower()
+            if pl in EXTRA_PROVIDERS and rest.strip():
+                res = await ask_provider(
+                    provider=pl,
+                    prompt=prompt,
+                    model=rest.strip(),
+                    system_prompt=system_prompt,
+                    file_paths=file_paths,
+                    include_reasoning=include_reasoning,
+                    timeout_sec=timeout_sec,
+                )
+                return raw, res
+
+        return raw, f"ERROR: Unknown target '{raw}'. Use 'codex', 'deepseek[:model]', 'ourfreemodel:<model>', 'wb2api:<model>', or '<extra_provider>:<model>'."
+
+    results = await asyncio.gather(*(_dispatch(t) for t in targets), return_exceptions=True)
+    sections: list[str] = []
+    for item in results:
+        if isinstance(item, Exception):
+            sections.append(f"## Target Error\n{type(item).__name__}: {item}")
+        else:
+            label, text = item
+            sections.append(f"## [{label}]\n\n{text}")
+    return "\n\n---\n\n".join(sections)
+
+
+@mcp.tool()
+async def list_teams() -> str:
+    """List all curated multi-model expert team presets available for `run_team`."""
+    lines: list[str] = ["Available Multi-Model Expert Teams (`run_team`):\n"]
+    for tid, info in TEAMS.items():
+        lines.append(f"### `{tid}` — {info['title']}")
+        lines.append(f"{info['description']}")
+        for m in info["members"]:
+            fb = f" (fallback: `{m['fallback']}`)" if m.get("fallback") else ""
+            lines.append(f"  - {m['role']} -> `{m['target']}`{fb}")
+        lines.append("")
+    return "\n".join(lines).strip()
+
+
+@mcp.tool()
+async def run_team(
+    prompt: str,
+    team: str = "core",
+    file_paths: list[str] | None = None,
+    extra_context: str = "",
+    include_codex: bool = False,
+    workdir: str = "",
+    include_reasoning: bool = False,
+    reasoning_effort: str = "",
+    timeout_sec: int = 120,
+) -> str:
+    """Run a curated multi-model expert team in parallel with SSE streaming and budget-safe automatic fallback.
+
+    Args:
+        prompt: The question, task, or review request for the team.
+        team: Preset team name: 'core' (3-model flagship, wb2api-first), 'paper' (5-expert academic review),
+              'code' (4-expert bug/architecture hunt), 'redteam' (6-family full red-team),
+              'fast' (quick 3-model), or 'credits' (4-model pure WorkBuddy credit burner).
+        file_paths: Optional local text file paths to attach read-only to all team members.
+        extra_context: Optional shared background instructions appended to each member's system prompt.
+        include_codex: If True, also add local ChatGPT Codex CLI (read-only sandbox) as an extra reviewer.
+        workdir: Optional workspace path passed to Codex when `include_codex=True`.
+        include_reasoning: When True, include reasoning_content if returned by reasoning models.
+        reasoning_effort: Optional reasoning effort for wb2api/codex ('low', 'medium', 'high'). Defaults to 'low' for 'fast' team and 'medium' for others.
+        timeout_sec: Total wall-clock budget per member in seconds (default 120, kept safely under Antigravity's 180s MCP limit).
+    """
+    key = team.strip().lower()
+    if key not in TEAMS:
+        valid = ", ".join(f"'{k}'" for k in TEAMS)
+        return f"ERROR: Unknown team '{team}'. Valid teams: {valid}. Call `list_teams` for details."
+
+    team_cfg = TEAMS[key]
+    members = list(team_cfg["members"])
+    if include_codex:
+        members.append(
+            {
+                "role": "本地仓库只读审计官 (ChatGPT Codex CLI)",
+                "target": "codex",
+                "system": (
+                    "你担任团队的【本地仓库只读审计官】。结合本地工作区上下文核查代码、配置与事实一致性，"
+                    "直接给出可验证的发现。"
+                ),
+            }
+        )
+
+    total_budget = max(20, min(int(timeout_sec), 165))
+    eff = reasoning_effort.strip() or ("low" if key == "fast" else "medium")
+
+    async def _invoke_spec(spec: str, sys_prompt: str, member_timeout: int) -> str:
+        lower = spec.lower()
+        if lower == "codex" or lower.startswith("codex:"):
+            parts = spec.split(":")
+            c_model = parts[1].strip() if len(parts) >= 2 else ""
+            c_effort = parts[2].strip() if len(parts) >= 3 and parts[2].strip() else eff
+            return await _run_codex_exec(
+                prompt=f"{sys_prompt}\n\n{prompt}",
+                workdir=workdir,
+                model=c_model,
+                reasoning_effort=c_effort,
+                file_paths=file_paths,
+                timeout_sec=member_timeout,
+            )
+
+        if lower == "deepseek" or lower.startswith("deepseek:"):
+            d_model = spec.split(":", 1)[1].strip() if ":" in spec else "deepseek-v4-pro"
+            return await ask_deepseek(
+                prompt=prompt,
+                model=d_model or "deepseek-v4-pro",
+                system_prompt=sys_prompt,
+                file_paths=file_paths,
+                include_reasoning=include_reasoning,
+                timeout_sec=member_timeout,
+            )
+
+        if lower.startswith("ourfreemodel:") or lower.startswith("ofm:"):
+            o_model = spec.split(":", 1)[1].strip()
+            return await ask_ourfreemodel(
+                prompt=prompt,
+                model=o_model,
+                system_prompt=sys_prompt,
+                file_paths=file_paths,
+                include_reasoning=include_reasoning,
+                timeout_sec=member_timeout,
+            )
+
+        if lower.startswith("wb2api:") or lower.startswith("wb:"):
+            w_model = spec.split(":", 1)[1].strip()
+            return await ask_wb2api(
+                prompt=prompt,
+                model=w_model,
+                system_prompt=sys_prompt,
+                file_paths=file_paths,
+                include_reasoning=include_reasoning,
+                reasoning_effort=eff,
+                timeout_sec=member_timeout,
+            )
+
+        if ":" in spec:
+            prefix, rest = spec.split(":", 1)
+            pl = prefix.strip().lower()
+            if pl in EXTRA_PROVIDERS and rest.strip():
+                return await ask_provider(
+                    provider=pl,
+                    prompt=prompt,
+                    model=rest.strip(),
+                    system_prompt=sys_prompt,
+                    file_paths=file_paths,
+                    include_reasoning=include_reasoning,
+                    timeout_sec=member_timeout,
+                )
+
+        return f"ERROR: Unsupported target spec '{spec}'."
+
+    async def _run_member(member: dict[str, str]) -> tuple[str, str]:
+        role_label = member["role"]
+        spec = member["target"]
+        fallback = member.get("fallback", "").strip()
+        sys_prompt = (
+            member["system"]
+            + "\n输出要求：直奔核心问题，分点列出具体定位与修改建议，避免冗长铺垫，总字数控制在 1000 字以内。"
+        )
+        if extra_context.strip():
+            sys_prompt = f"{sys_prompt}\n\n补充背景：\n{extra_context.strip()}"
+
+        t_start = time.monotonic()
+        res = await _invoke_spec(spec, sys_prompt, total_budget)
+        if res.startswith("ERROR") and fallback:
+            remaining = int(total_budget - (time.monotonic() - t_start))
+            if remaining >= 25:
+                fb_res = await _invoke_spec(fallback, sys_prompt, min(remaining, 90))
+                if not fb_res.startswith("ERROR"):
+                    return role_label, f"> [主路线 `{spec}` 暂不可用，已自动切换至 `{fallback}`]\n\n{fb_res}"
+                return role_label, f"{res}\n\n[Fallback `{fallback}` also failed]:\n{fb_res}"
+        return role_label, res
+
+    results = await asyncio.gather(*(_run_member(m) for m in members), return_exceptions=True)
+    header = f"# Team Run: `{key}` — {team_cfg['title']} ({len(members)} members)\n"
+    sections: list[str] = [header]
+    for item in results:
+        if isinstance(item, Exception):
+            sections.append(f"## Member Error\n{type(item).__name__}: {item}")
+        else:
+            role_label, text = item
+            sections.append(f"## {role_label}\n\n{text}")
+    return "\n\n---\n\n".join(sections)
+
+
+# ── Quota & Usage Dashboard (Native Antigravity MCP App) ──────────────────────
+
+
+async def _fetch_deepseek_quota() -> dict[str, Any]:
+    api_key = _get_cfg("DEEPSEEK_API_KEY")
+    base_url = _get_cfg("DEEPSEEK_BASE_URL", DEFAULT_DEEPSEEK_BASE_URL)
+    if not api_key:
+        return {
+            "configured": False,
+            "status": "unconfigured",
+            "base_url": base_url,
+            "is_available": False,
+            "balances": [],
+            "error": "未配置 DEEPSEEK_API_KEY",
+        }
+    parsed = urlparse(base_url.strip())
+    origin = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else "https://api.deepseek.com"
+    endpoint = f"{origin}/user/balance"
+    try:
+        async with httpx.AsyncClient(timeout=8, trust_env=not _is_loopback_url(endpoint)) as client:
+            resp = await client.get(endpoint, headers={"Authorization": f"Bearer {api_key}"})
+        if resp.status_code == 200:
+            data = resp.json()
+            return {
+                "configured": True,
+                "status": "ok",
+                "base_url": base_url,
+                "is_available": bool(data.get("is_available", False)),
+                "balances": data.get("balance_infos") or [],
+                "error": "",
+            }
+        return {
+            "configured": True,
+            "status": "error",
+            "base_url": base_url,
+            "is_available": False,
+            "balances": [],
+            "error": f"HTTP {resp.status_code}: {resp.text[:200]}",
+        }
+    except Exception as exc:
+        return {
+            "configured": True,
+            "status": "error",
+            "base_url": base_url,
+            "is_available": False,
+            "balances": [],
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
+
+async def _read_codex_quota() -> dict[str, Any]:
+    now = int(time.time())
+    codex_cmd = _resolve_codex_cmd()
+    login_status = "未安装"
+    installed = bool(codex_cmd)
+    if codex_cmd:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *codex_cmd,
+                "login",
+                "status",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=6)
+            login_status = (
+                out_b.decode("utf-8", errors="replace") + " " + err_b.decode("utf-8", errors="replace")
+            ).strip() or f"exit {proc.returncode}"
+        except Exception as exc:
+            login_status = f"检查异常: {exc}"
+
+    result: dict[str, Any] = {
+        "installed": installed,
+        "login_status": login_status,
+        "plan_type": "",
+        "snapshot_at": "",
+        "primary": None,
+        "secondary": None,
+        "credits": None,
+        "rate_limit_reached_type": None,
+    }
+
+    sessions_dir = Path.home() / ".codex" / "sessions"
+    if not sessions_dir.is_dir():
+        return result
+
+    try:
+        files = sorted(sessions_dir.rglob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        return result
+
+    def _shape_window(win: dict[str, Any] | None) -> dict[str, Any] | None:
+        if not isinstance(win, dict):
+            return None
+        used = float(win.get("used_percent") or 0.0)
+        resets_at = int(win.get("resets_at") or 0)
+        expired = resets_at > 0 and resets_at <= now
+        return {
+            "used_percent": round(used, 1),
+            "remaining_percent": round(max(0.0, 100.0 - used), 1),
+            "window_minutes": int(win.get("window_minutes") or 0),
+            "resets_at": resets_at,
+            "resets_in_sec": max(0, resets_at - now) if resets_at > 0 else 0,
+            "window_expired": expired,
+        }
+
+    for f in files[:15]:
+        try:
+            lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in reversed(lines):
+            if "rate_limits" not in line:
+                continue
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            payload = ev.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            rl = payload.get("rate_limits")
+            if isinstance(rl, dict) and (rl.get("primary") or rl.get("secondary")):
+                result["plan_type"] = str(rl.get("plan_type") or "")
+                result["snapshot_at"] = str(ev.get("timestamp") or "")
+                result["primary"] = _shape_window(rl.get("primary"))
+                result["secondary"] = _shape_window(rl.get("secondary"))
+                result["credits"] = rl.get("credits")
+                result["rate_limit_reached_type"] = rl.get("rate_limit_reached_type")
+                return result
+    return result
+
+
+async def _fetch_ourfreemodel_quota() -> dict[str, Any]:
+    now_ms = int(time.time() * 1000)
+    today = datetime.now().strftime("%Y-%m-%d")
+    base_url = _get_cfg("OURFREEMODEL_BASE_URL", DEFAULT_OURFREEMODEL_BASE_URL)
+    api_key = _get_cfg("OURFREEMODEL_API_KEY")
+    models_endpoint = _normalize_openai_endpoint(base_url, "/models")
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+
+    listening = False
+    model_count = 0
+    gateway_error = ""
+    try:
+        async with httpx.AsyncClient(timeout=4, trust_env=not _is_loopback_url(models_endpoint)) as client:
+            r = await client.get(models_endpoint, headers=headers)
+        if r.status_code == 200:
+            listening = True
+            body = r.json()
+            model_count = len(body.get("data", [])) if isinstance(body, dict) else 0
+        else:
+            gateway_error = f"HTTP {r.status_code}"
+    except httpx.ConnectError:
+        gateway_error = "网关未监听（请保持 DeepSeek Harness 在后台运行）"
+    except Exception as exc:
+        gateway_error = f"{type(exc).__name__}: {exc}"
+
+    dsh_dir = Path.home() / ".dsh" / "channel-pack"
+    providers: dict[str, dict[str, Any]] = {}
+
+    # 1. Read strictly non-secret account metadata (enabled, expiry, cooldowns)
+    state_file = dsh_dir / "state.json"
+    if state_file.is_file():
+        try:
+            st = json.loads(state_file.read_text(encoding="utf-8", errors="replace"))
+            for acc in st.get("accounts") or []:
+                if not isinstance(acc, dict):
+                    continue
+                prov = str(acc.get("provider") or "unknown")
+                entry = providers.setdefault(
+                    prov,
+                    {
+                        "provider": prov,
+                        "accounts": 0,
+                        "enabled": False,
+                        "expires_at": 0,
+                        "expires_in_sec": None,
+                        "active_cooldowns": [],
+                        "today_requests": 0,
+                        "today_tokens": 0,
+                        "today_errors": 0,
+                        "total_requests": 0,
+                        "total_tokens": 0,
+                        "checkin": "",
+                    },
+                )
+                entry["accounts"] += 1
+                if acc.get("enabled"):
+                    entry["enabled"] = True
+                exp = int(acc.get("expiresAt") or 0)
+                if exp > entry["expires_at"]:
+                    entry["expires_at"] = exp
+                    entry["expires_in_sec"] = int((exp - now_ms) / 1000)
+                rl_map = acc.get("modelRateLimits") or {}
+                if isinstance(rl_map, dict):
+                    for m_name, until_ms in rl_map.items():
+                        if isinstance(until_ms, (int, float)) and until_ms > now_ms:
+                            entry["active_cooldowns"].append(
+                                {"model": str(m_name), "until_ms": int(until_ms), "wait_sec": int((until_ms - now_ms) / 1000)}
+                            )
+        except Exception:
+            pass
+
+    # 2. Read token-ledger.json (today + cumulative token & request stats)
+    today_models: list[dict[str, Any]] = []
+    ledger_file = dsh_dir / "token-ledger.json"
+    if ledger_file.is_file():
+        try:
+            lg = json.loads(ledger_file.read_text(encoding="utf-8", errors="replace"))
+            days = lg.get("days") or {}
+            for day_key, bucket in days.items():
+                if not isinstance(bucket, dict):
+                    continue
+                for composite, stats in bucket.items():
+                    if not isinstance(stats, dict):
+                        continue
+                    parts = str(composite).split("|")
+                    prov = parts[1] if len(parts) >= 2 else "unknown"
+                    model_name = parts[3] if len(parts) >= 4 else composite
+                    req = int(stats.get("requests") or 0)
+                    errs = int(stats.get("errors") or 0)
+                    inp = int(stats.get("inputTokens") or 0)
+                    out = int(stats.get("outputTokens") or 0)
+                    tok = inp + out
+                    entry = providers.setdefault(
+                        prov,
+                        {
+                            "provider": prov,
+                            "accounts": 0,
+                            "enabled": False,
+                            "expires_at": 0,
+                            "expires_in_sec": None,
+                            "active_cooldowns": [],
+                            "today_requests": 0,
+                            "today_tokens": 0,
+                            "today_errors": 0,
+                            "total_requests": 0,
+                            "total_tokens": 0,
+                            "checkin": "",
+                        },
+                    )
+                    entry["total_requests"] += req
+                    entry["total_tokens"] += tok
+                    if day_key == today:
+                        entry["today_requests"] += req
+                        entry["today_tokens"] += tok
+                        entry["today_errors"] += errs
+                        tps_cnt = int(stats.get("tpsCount") or 0)
+                        avg_tps = round(float(stats.get("tpsSum") or 0.0) / tps_cnt, 1) if tps_cnt > 0 else 0.0
+                        today_models.append(
+                            {
+                                "provider": prov,
+                                "model": model_name,
+                                "requests": req,
+                                "errors": errs,
+                                "input_tokens": inp,
+                                "output_tokens": out,
+                                "total_tokens": tok,
+                                "avg_tps": avg_tps,
+                            }
+                        )
+        except Exception:
+            pass
+
+    # 3. Read auto-checkin.json summary
+    checkin_summary = ""
+    checkin_date = ""
+    checkin_file = dsh_dir / "auto-checkin.json"
+    if checkin_file.is_file():
+        try:
+            ck = json.loads(checkin_file.read_text(encoding="utf-8", errors="replace"))
+            checkin_summary = str(ck.get("lastResult") or "")
+            checkin_date = str(ck.get("lastDate") or "")
+            for ch in ck.get("channels") or []:
+                if isinstance(ch, dict):
+                    p_name = str(ch.get("provider") or "")
+                    if p_name in providers:
+                        providers[p_name]["checkin"] = str(ch.get("text") or "")
+        except Exception:
+            pass
+
+    # Sort providers: active main channels (qodercn/loomy) first, then today used, then alphabetical
+    def _prov_sort(item: dict[str, Any]) -> tuple[int, int, str]:
+        p = item["provider"]
+        prio = 0 if p in ("qodercn", "loomy") else (1 if item["today_requests"] > 0 else 2)
+        return (prio, -item["today_tokens"], p)
+
+    provider_list = sorted(providers.values(), key=_prov_sort)
+    today_models.sort(key=lambda x: (-x["total_tokens"], -x["requests"]))
+
+    return {
+        "listening": listening,
+        "base_url": base_url,
+        "key_set": bool(api_key),
+        "model_count": model_count,
+        "error": gateway_error,
+        "checkin_date": checkin_date,
+        "checkin_summary": checkin_summary,
+        "providers": provider_list,
+        "today_models": today_models[:20],
+    }
+
+
+def _read_bridge_usage() -> dict[str, Any]:
+    today = datetime.now().strftime("%Y-%m-%d")
+    today_calls = 0
+    today_tokens = 0
+    total_calls = 0
+    total_tokens = 0
+    by_model: dict[str, dict[str, Any]] = {}
+    recent: list[dict[str, Any]] = []
+
+    if USAGE_LOG_FILE.is_file():
+        try:
+            for line in USAGE_LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                total_calls += 1
+                tok = int(rec.get("total_tokens") or 0)
+                total_tokens += tok
+                if rec.get("day") == today:
+                    today_calls += 1
+                    today_tokens += tok
+                m_key = f"{rec.get('provider', '?')}:{rec.get('model', '?')}"
+                agg = by_model.setdefault(
+                    m_key,
+                    {"key": m_key, "provider": rec.get("provider", ""), "model": rec.get("model", ""), "calls": 0, "ok": 0, "tokens": 0},
+                )
+                agg["calls"] += 1
+                if rec.get("ok"):
+                    agg["ok"] += 1
+                agg["tokens"] += tok
+                recent.append(rec)
+        except OSError:
+            pass
+
+    models_sorted = sorted(by_model.values(), key=lambda x: (-x["tokens"], -x["calls"]))
+    return {
+        "today_calls": today_calls,
+        "today_tokens": today_tokens,
+        "total_calls": total_calls,
+        "total_tokens": total_tokens,
+        "by_model": models_sorted[:15],
+        "recent": list(reversed(recent[-12:])),
+    }
+
+
+async def _fetch_wb2api_quota() -> dict[str, Any]:
+    now = int(time.time())
+    base_url = _get_cfg("WB2API_BASE_URL", DEFAULT_WB2API_BASE_URL)
+    api_key = _get_cfg("WB2API_API_KEY")
+    wb_dir_raw = _get_cfg("WB2API_DIR", DEFAULT_WB2API_DIR)
+    wb_dir = Path(wb_dir_raw).expanduser() if wb_dir_raw else None
+    parsed = urlparse(base_url.strip())
+    origin = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else "http://127.0.0.1:7863"
+
+    listening = False
+    healthy_accounts = 0
+    total_accounts = 0
+    realm_servable: dict[str, Any] = {}
+    model_count = 0
+    error = ""
+
+    try:
+        async with httpx.AsyncClient(timeout=4, trust_env=not _is_loopback_url(origin)) as client:
+            h = await client.get(f"{origin}/healthz")
+            if h.status_code == 200:
+                listening = True
+                hd = h.json()
+                healthy_accounts = int(hd.get("healthy") or 0)
+                total_accounts = int(hd.get("total") or 0)
+                realm_servable = hd.get("realm_servable") or {}
+                m = await client.get(
+                    _normalize_openai_endpoint(base_url, "/models"),
+                    headers={"Authorization": f"Bearer {api_key}"} if api_key else {},
+                )
+                if m.status_code == 200:
+                    model_count = len(m.json().get("data", []))
+            else:
+                error = f"HTTP {h.status_code}"
+    except httpx.ConnectError:
+        error = "服务未启动（双击 wb2api.exe 后可用）"
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+
+    total_credits = 0
+    expiring_credits = 0
+    earliest_expiry = ""
+    earliest_expiry_in_sec: int | None = None
+    earliest_remaining = 0
+    last_checkin_day = ""
+    expiry_buckets: list[dict[str, Any]] = []
+    req_count = 0
+    tok_count = 0
+
+    state_file = (wb_dir / "data" / "state.json") if wb_dir else None
+    if state_file and state_file.is_file():
+        try:
+            st = json.loads(state_file.read_text(encoding="utf-8", errors="replace"))
+            accounts = st.get("accounts") or {}
+            if isinstance(accounts, dict):
+                for _uid, acc in accounts.items():
+                    if not isinstance(acc, dict) or acc.get("disabled"):
+                        continue
+                    total_credits += int(acc.get("credits") or 0)
+                    expiring_credits += int(acc.get("credits_expiring") or 0)
+                    if acc.get("last_checkin_day"):
+                        last_checkin_day = max(last_checkin_day, str(acc["last_checkin_day"]))
+                    tu = acc.get("token_usage") or {}
+                    if isinstance(tu, dict):
+                        req_count += int(tu.get("request_count") or 0)
+                        tok_count += int(tu.get("total_tokens") or 0)
+                    ee = str(acc.get("credits_earliest_expiry") or "")
+                    if ee:
+                        try:
+                            dt_exp = datetime.fromisoformat(ee)
+                            sec_left = int(dt_exp.timestamp() - now)
+                            if earliest_expiry_in_sec is None or sec_left < earliest_expiry_in_sec:
+                                earliest_expiry_in_sec = sec_left
+                                earliest_expiry = ee
+                                earliest_remaining = int(acc.get("credits_earliest_remaining") or 0)
+                        except ValueError:
+                            pass
+                    for b in acc.get("credits_expiry_buckets") or []:
+                        if isinstance(b, dict) and int(b.get("remain") or 0) > 0:
+                            expiry_buckets.append(
+                                {
+                                    "date": str(b.get("date") or ""),
+                                    "expires_at": str(b.get("expires_at") or ""),
+                                    "remain": int(b.get("remain") or 0),
+                                }
+                            )
+        except Exception:
+            pass
+
+    expiry_buckets.sort(key=lambda x: x["date"])
+    return {
+        "listening": listening,
+        "base_url": base_url,
+        "panel_url": f"{origin}/panel/",
+        "healthy_accounts": healthy_accounts,
+        "total_accounts": total_accounts,
+        "realm_servable": realm_servable,
+        "model_count": model_count,
+        "error": error,
+        "credits": total_credits,
+        "credits_expiring": expiring_credits,
+        "earliest_expiry": earliest_expiry,
+        "earliest_expiry_in_sec": earliest_expiry_in_sec,
+        "earliest_remaining": earliest_remaining,
+        "last_checkin_day": last_checkin_day,
+        "expiry_buckets": expiry_buckets[:8],
+        "request_count": req_count,
+        "total_tokens": tok_count,
+    }
+
+
+async def _fetch_extra_providers_quota(bridge: dict[str, Any]) -> list[dict[str, Any]]:
+    today = datetime.now().strftime("%Y-%m-%d")
+    per_prov_today: dict[str, dict[str, int]] = {}
+    if USAGE_LOG_FILE.is_file():
+        try:
+            for line in USAGE_LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if rec.get("day") != today:
+                    continue
+                p = str(rec.get("provider") or "")
+                if p in EXTRA_PROVIDERS:
+                    st = per_prov_today.setdefault(p, {"calls": 0, "tokens": 0})
+                    st["calls"] += 1
+                    st["tokens"] += int(rec.get("total_tokens") or 0)
+        except OSError:
+            pass
+
+    async def _probe_one(pid: str, meta: dict[str, str]) -> dict[str, Any] | None:
+        key = _get_cfg(meta["env_key"])
+        if not key:
+            return None
+        base_url = _get_cfg(meta["env_url"], meta["default_url"])
+        endpoint = _normalize_openai_endpoint(base_url, "/models")
+        status = "configured"
+        model_count = 0
+        detail = ""
+        try:
+            async with httpx.AsyncClient(timeout=5, trust_env=not _is_loopback_url(endpoint)) as client:
+                r = await client.get(endpoint, headers={"Authorization": f"Bearer {key}"})
+            if r.status_code == 200:
+                status = "ok"
+                try:
+                    body = r.json()
+                    items = body.get("data", []) if isinstance(body, dict) else (body if isinstance(body, list) else [])
+                    model_count = len(items)
+                except ValueError:
+                    pass
+            elif r.status_code in (401, 403):
+                status = "auth_error"
+                detail = f"HTTP {r.status_code} (检查 Key)"
+            else:
+                # Some providers (e.g. Volcengine Ark / Zhipu) may not expose /models; key may still work for chat
+                status = "configured"
+                detail = f"/models HTTP {r.status_code}"
+        except Exception as exc:
+            status = "error"
+            detail = f"{type(exc).__name__}"
+
+        today_st = per_prov_today.get(pid, {"calls": 0, "tokens": 0})
+        return {
+            "id": pid,
+            "label": meta["label"],
+            "base_url": base_url,
+            "status": status,
+            "model_count": model_count,
+            "detail": detail,
+            "quota_note": meta["quota_note"],
+            "today_calls": today_st["calls"],
+            "today_tokens": today_st["tokens"],
+        }
+
+    probed = await asyncio.gather(*(_probe_one(pid, m) for pid, m in EXTRA_PROVIDERS.items()))
+    return [x for x in probed if x is not None]
+
+
+async def _collect_quota_snapshot() -> dict[str, Any]:
+    bridge = _read_bridge_usage()
+    ds, cx, ofm, wb, extras = await asyncio.gather(
+        _fetch_deepseek_quota(),
+        _read_codex_quota(),
+        _fetch_ourfreemodel_quota(),
+        _fetch_wb2api_quota(),
+        _fetch_extra_providers_quota(bridge),
+    )
+    teams_meta = [
+        {
+            "id": tid,
+            "title": info["title"],
+            "description": info["description"],
+            "members": [m["role"] for m in info["members"]],
+        }
+        for tid, info in TEAMS.items()
+    ]
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "local_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "deepseek": ds,
+        "codex": cx,
+        "ourfreemodel": ofm,
+        "wb2api": wb,
+        "extra_providers": extras,
+        "bridge_usage": bridge,
+        "teams": teams_meta,
+    }
+
+
+def _format_quota_summary(snap: dict[str, Any]) -> str:
+    lines: list[str] = [f"多模型额度快照 ({snap['local_time']}):"]
+    ds = snap["deepseek"]
+    if ds["status"] == "ok" and ds["balances"]:
+        bal_str = ", ".join(
+            f"{b.get('total_balance')} {b.get('currency')} (充值 {b.get('topped_up_balance')}, 赠送 {b.get('granted_balance')})"
+            for b in ds["balances"]
+        )
+        lines.append(f"- DeepSeek 官方余额: {bal_str} (可用={ds['is_available']})")
+    else:
+        lines.append(f"- DeepSeek 官方余额: {ds.get('error') or ds['status']}")
+
+    cx = snap["codex"]
+    p = cx.get("primary")
+    s = cx.get("secondary")
+    if p or s:
+        p_txt = (
+            f"5h窗口 剩 {p['remaining_percent']}% (已用 {p['used_percent']}%{'，已过重置点' if p['window_expired'] else ''})"
+            if p
+            else "5h窗口 N/A"
+        )
+        s_txt = (
+            f"7天窗口 剩 {s['remaining_percent']}% (已用 {s['used_percent']}%{'，已过重置点' if s['window_expired'] else ''})"
+            if s
+            else "7天窗口 N/A"
+        )
+        lines.append(f"- ChatGPT / Codex ({cx.get('plan_type') or 'unknown'}): {p_txt} | {s_txt} [快照于 {cx.get('snapshot_at')}]")
+    else:
+        lines.append(f"- ChatGPT / Codex: {cx.get('login_status')} (尚无本地限额快照)")
+
+    wb = snap.get("wb2api") or {}
+    if wb:
+        wb_st = f"在线 ({wb.get('model_count', 0)} 模型)" if wb.get("listening") else f"离线 ({wb.get('error', '')})"
+        exp_note = ""
+        if wb.get("earliest_remaining") and wb.get("earliest_expiry"):
+            exp_note = f"，其中 {wb['earliest_remaining']} 积分将于 {wb['earliest_expiry'][:16].replace('T', ' ')} 过期"
+        lines.append(f"- WorkBuddy (wb2api): {wb_st} | 积分 {wb.get('credits', 0)}{exp_note}")
+
+    ofm = snap["ourfreemodel"]
+    if ofm["listening"]:
+        cline = next((x for x in ofm["providers"] if x["provider"] == "cline"), None)
+        cline_txt = f"，cline 今日 {cline['today_requests']} 次 / {cline['today_tokens']} tokens" if cline else ""
+        lines.append(f"- our-free-model 网关: 在线 ({ofm['model_count']} 模型 @ {ofm['base_url']}{cline_txt})")
+    else:
+        lines.append(f"- our-free-model 网关: 离线 ({ofm.get('error')})")
+
+    for ex in snap.get("extra_providers") or []:
+        st = f"在线 ({ex['model_count']} 模型)" if ex["status"] == "ok" else (ex["detail"] or ex["status"])
+        lines.append(f"- {ex['label']} ({ex['id']}): {st} | 今日 {ex['today_calls']} 次 / {ex['today_tokens']} tok | {ex['quota_note']}")
+
+    bu = snap["bridge_usage"]
+    lines.append(f"- 本桥接累计记录: 今日 {bu['today_calls']} 次 ({bu['today_tokens']} tokens) / 总计 {bu['total_calls']} 次 ({bu['total_tokens']} tokens)")
+    return "\n".join(lines)
+
+
+@mcp.resource(
+    QUOTA_APP_URI,
+    name="多模型额度看板",
+    description="Interactive quota & usage dashboard for DeepSeek Official, ChatGPT Codex, and our-free-model.",
+    mime_type="text/html;profile=mcp-app",
+    meta={"ui": {"prefersBorder": False}},
+)
+def quota_app_html() -> str:
+    if QUOTA_HTML_FILE.is_file():
+        return QUOTA_HTML_FILE.read_text(encoding="utf-8")
+    return "<!doctype html><html><body><h3>quota_app.html 尚未生成</h3></body></html>"
+
+
+@mcp.tool(
+    name="open_quota_panel",
+    title="多模型额度",
+    meta=QUOTA_PANE_META,
+    structured_output=False,
+)
+async def open_quota_panel() -> CallToolResult:
+    """Open the interactive Multi-Model Quota & Usage Dashboard in the side pane (or sidebar global view)."""
+    snap = await _collect_quota_snapshot()
+    return CallToolResult(
+        content=[TextContent(type="text", text=_format_quota_summary(snap))],
+        structuredContent=snap,
+    )
+
+
+@mcp.tool(
+    name="get_quota_snapshot",
+    title="刷新多模型额度",
+    meta=APP_AND_MODEL_META,
+    structured_output=False,
+)
+async def get_quota_snapshot() -> CallToolResult:
+    """Fetch live quota/balance snapshot for DeepSeek Official API, ChatGPT Codex, and our-free-model gateway."""
+    snap = await _collect_quota_snapshot()
+    return CallToolResult(
+        content=[TextContent(type="text", text=_format_quota_summary(snap))],
+        structuredContent=snap,
+    )
+
+
+if __name__ == "__main__":
+    mcp.run(transport="stdio")

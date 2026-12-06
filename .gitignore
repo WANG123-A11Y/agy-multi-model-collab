@@ -1,0 +1,23 @@
+# Secrets & local runtime state (NEVER commit!)
+bridge.env
+*.env
+!bridge.env.example
+usage_log.jsonl
+*.jsonl
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Node / UI build
+ui/node_modules/
+node_modules/
+npm-debug.log*
+
+# OS / Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

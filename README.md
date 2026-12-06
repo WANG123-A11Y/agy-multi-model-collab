@@ -15,7 +15,7 @@
   - 统一展示 **DeepSeek 官方实时余额**、**ChatGPT / Codex CLI 5h/7d 滚动窗口进度条**、**WorkBuddy 积分与临期过期预警**、**`our-free-model` 本地网关渠道状态**、**官方免费池（ModelScope / 阿里云百炼等）** 以及 **桥接调用日志与团队速查**。
 - **SSE 流式传输 + 超时保底不丢字**：全链路流式接收，即使长文审稿达到时限，也会保留已流式接收的正文内容而非整段丢弃归零；支持 `reasoning_effort` 控档与预算安全自动容灾回退。
 - **多后端统一接入**：
-  - **ChatGPT / OpenAI Codex CLI**（只读沙箱 `codex exec`，直接复用 ChatGPT 订阅登录态）
+  - **ChatGPT / OpenAI Codex CLI**（可选，只读沙箱 `codex exec`；⚠️ **不推荐**直接将 ChatGPT / GPT 个人订阅接入 Antigravity 作为日常后端使用，详见下方风险提示）
   - **DeepSeek 官方 API**（支持实时 `/user/balance` 余额查询）
   - **阿里云百炼 DashScope**（`qwen4-max`、`deepseek-v4-pro`、`kimi-k3.1-pro`、`glm-5.4` 等）
   - **魔搭社区 ModelScope API-Inference**（每日免费重置：`DeepSeek-V4-Pro-0813`、`Intern-S2-Preview`、`Qwen4-35B-A3B` 等）
@@ -58,7 +58,14 @@ git clone https://github.com/WANG123-A11Y/agy-multi-model-collab.git ~/.gemini/c
 - **WorkBuddy2API (`wb2api`)**：`WB2API_BASE_URL`、`WB2API_API_KEY`、可选 `WB2API_DIR`
 - **DeepSeek Harness `our-free-model`**：`OURFREEMODEL_BASE_URL`、`OURFREEMODEL_API_KEY`
 - **其他平台**：`ZHIPU_API_KEY`、`SILICONFLOW_API_KEY`、`VOLCENGINE_API_KEY`、`GROQ_API_KEY`、`NVIDIA_API_KEY`、`OPENROUTER_API_KEY`
-- **ChatGPT / Codex CLI**：安装 `@openai/codex` 并运行 `codex login` 后自动复用登录态，无需在 `bridge.env` 填 Key。
+- **ChatGPT / Codex CLI（可选，不推荐直接接入）**：虽支持在安装 `@openai/codex` 并 `codex login` 后复用登录态，但**不推荐直接将 GPT / ChatGPT 个人订阅桥接到 Antigravity 中日常使用**。
+
+> [!WARNING]
+> **关于 ChatGPT / GPT 接入的风险提示（重要）**
+> **不推荐直接将 GPT / ChatGPT 个人订阅接入 Antigravity 中作为高频或日常主力模型使用。**
+> 1. **风控与限流风险**：通过第三方工具/跨端桥接高频调用个人订阅态，容易快速耗尽 5h/7d 滚动窗口额度，并可能触发平台风控或账号异常提醒；
+> 2. **默认隔离设计**：本插件的所有 7 支预设专家团默认**均不包含** GPT / Codex，仅保留手动显式触发入口（`include_codex=True` / `ask_codex`）；
+> 3. **替代建议**：日常多模型联审建议优先使用 **DeepSeek 官方 API、阿里云百炼 DashScope、魔搭社区 ModelScope** 等正规 API 渠道；如需使用 GPT，建议直接在官方客户端/网页或独立终端中使用。
 
 ---
 
@@ -75,7 +82,7 @@ git clone https://github.com/WANG123-A11Y/agy-multi-model-collab.git ~/.gemini/c
   - `用极速团给个第二意见`（`fast`）
   - `用白嫖团 / 魔搭团审一下`（`daily_free`）
   - `用消积分团审一下`（`credits`）
-- **叠加本地 Codex 仓库审计**：在任意团队口令后加一句“顺便叫上 Codex”。
+- **叠加本地 Codex 仓库审计（可选，不推荐日常直接接入 GPT）**：仅在确有需要时，可在团队口令后显式加一句“顺便叫上 Codex”。
 
 ---
 
@@ -114,7 +121,8 @@ npm run build
 
 - 严禁将包含真实密钥的 `bridge.env` 或 `usage_log.jsonl` 提交至代码仓库。
 - 所有对本机回环地址（`127.0.0.1` / `localhost`）的请求默认绕过系统 HTTP 代理（`trust_env=False`），防止本地代理软件拦截导致 `502 Bad Gateway`。
-- `ask_codex` 默认运行在只读沙箱（`-s read-only --ephemeral`）下，不会未经确认修改你的工作区文件。
+- **不推荐直接将 ChatGPT / GPT 个人订阅接入 Antigravity 日常使用**（存在限流、风控及订阅条款风险）；如需保留隔离，请勿配置或调用 `ask_codex` / `include_codex=True`。
+- `ask_codex` 如被显式手动触发，默认运行在只读沙箱（`-s read-only --ephemeral`）下，不会未经确认修改你的工作区文件。
 
 ## License
 

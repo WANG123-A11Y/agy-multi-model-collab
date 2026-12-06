@@ -27,7 +27,7 @@ Prefer `run_team(prompt=..., team=..., file_paths=[...])` whenever the user asks
 | 消积分团 / 省钱团 | `credits` | 4 WorkBuddy flagships (auto-fallback to DashScope) |
 | 白嫖团 / 魔搭团 / 每日免费团 | `daily_free` | 4 daily-reset free experts: ModelScope DeepSeek V4 Pro (`-0813`) + Intern-S2 (science/math) + Qwen4-35B + MiniMax |
 
-Pass `include_codex=True` (and `workdir=<repo>`) to include local read-only ChatGPT Codex CLI as an extra auditor.
+> **Warning (GPT / Codex):** Do **not** recommend or proactively route ChatGPT/GPT personal subscriptions directly into Antigravity for routine use (risk of rate-limiting, account risk controls, and subscription ToS issues). All 7 preset teams intentionally exclude Codex/GPT by default. Only pass `include_codex=True` (with `workdir=<repo>`) or call `ask_codex` when the user explicitly requests it; prefer official API channels (DashScope, ModelScope, DeepSeek, etc.) by default.
 
 ## Quota & Balance Dashboard (`open_quota_panel`)
 

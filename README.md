@@ -19,8 +19,8 @@
   - **DeepSeek 官方 API**（支持实时 `/user/balance` 余额查询）
   - **阿里云百炼 DashScope**（`qwen4-max`、`deepseek-v4-pro`、`kimi-k3.1-pro`、`glm-5.4` 等）
   - **魔搭社区 ModelScope API-Inference**（每日免费重置：`DeepSeek-V4-Pro-0813`、`Intern-S2-Preview`、`Qwen4-35B-A3B` 等）
-  - **WorkBuddy2API (`wb2api-panel`)**（本地 `127.0.0.1:7863`，内置并发信号量保护与积分到期追踪）
-  - **DeepSeek Harness `our-free-model` 本地转发网关**（本地 `127.0.0.1:18326`）
+  - **[WorkBuddy2API (`wb2api-panel`)](https://github.com/misakano7545/workbuddy2api-panel)**（本地 `127.0.0.1:7863`，内置并发信号量保护与积分到期追踪；亦兼容 [yreidev/workbuddy2api-panel](https://github.com/yreidev/workbuddy2api-panel) 等分支）
+  - **DeepSeek Harness [`our-free-model`](https://github.com/Ebony-Vinyl/dsh-our-free-model) 本地转发网关**（本地 `127.0.0.1:18326`，基于 [deepseek-ai/deepseek-harness](https://github.com/deepseek-ai/deepseek-harness)）
   - **更多 OpenAI 兼容免费档即插即用**：智谱 AI、硅基流动 SiliconFlow、火山方舟、GroqCloud、NVIDIA NIM、OpenRouter。
 - **本地密钥安全**：所有密钥仅保存在本机 `bridge.env`（已加入 `.gitignore`），每次调用动态读取、改完即生效，且绝不在工具输出中回显密钥。
 
@@ -123,6 +123,23 @@ npm run build
 - 所有对本机回环地址（`127.0.0.1` / `localhost`）的请求默认绕过系统 HTTP 代理（`trust_env=False`），防止本地代理软件拦截导致 `502 Bad Gateway`。
 - **不推荐直接将 ChatGPT / GPT 个人订阅接入 Antigravity 日常使用**（存在限流、风控及订阅条款风险）；如需保留隔离，请勿配置或调用 `ask_codex` / `include_codex=True`。
 - `ask_codex` 如被显式手动触发，默认运行在只读沙箱（`-s read-only --ephemeral`）下，不会未经确认修改你的工作区文件。
+
+---
+
+## 上游项目与致谢 / Upstream & Acknowledgements
+
+本项目为 Antigravity 侧的 **MCP 多模型编排桥接层与交互额度看板**，在多渠道免费模型与本地网关适配中直接对接并受益于以下优秀开源上游项目，特此致谢并明确标注出处：
+
+| 项目 | 上游仓库 | 在本插件中的角色 |
+| :--- | :--- | :--- |
+| **our-free-model (`dsh-our-free-model`)** | [Ebony-Vinyl/dsh-our-free-model](https://github.com/Ebony-Vinyl/dsh-our-free-model) | 提供本地 OpenAI 兼容通道网关（默认 `127.0.0.1:18326`）与多平台免费/聚合模型接入，供本插件 `ask_ourfreemodel`、`list_ourfreemodel_models` 及多支预设团队调用与看板状态展示 |
+| **DeepSeek Harness (`dsh`)** | [deepseek-ai/deepseek-harness](https://github.com/deepseek-ai/deepseek-harness) | `dsh-our-free-model` 所依赖的开源插件化 Agent 运行时宿主 |
+| **WorkBuddy2API Panel (`wb2api-panel`)** | [misakano7545/workbuddy2api-panel](https://github.com/misakano7545/workbuddy2api-panel) / [yreidev/workbuddy2api-panel](https://github.com/yreidev/workbuddy2api-panel)（上游：[linguo2625469/workbuddy2api-panel](https://github.com/linguo2625469/workbuddy2api-panel) · [HanawaBanana/workbuddy2api](https://github.com/HanawaBanana/workbuddy2api)） | 提供本地多账号 OpenAI 兼容网关（默认 `127.0.0.1:7863`）与积分状态文件，供 `ask_wb2api`、`list_wb2api_models`、`credits` 团队及额度看板的临期积分追踪对接 |
+| **MCP Python SDK (`FastMCP`)** | [modelcontextprotocol/python-sdk](https://github.com/modelcontextprotocol/python-sdk) | 驱动本插件的 MCP 服务端与工具注册 |
+| **MCP Apps SDK (`@modelcontextprotocol/ext-apps`)** | [modelcontextprotocol/ext-apps](https://github.com/modelcontextprotocol/ext-apps) | 驱动 Antigravity 侧边栏/全屏原生交互式「多模型额度」窗口 |
+| **OpenAI Codex CLI** | [openai/codex](https://github.com/openai/codex) | 可选本地只读仓库审计后端（默认不启用，且不推荐将个人订阅直接桥接进 Antigravity 日常使用） |
+
+> **独立性声明**：本仓库**不包含、不内置也不重新分发**上述 `dsh-our-free-model`、`deepseek-harness` 或 `workbuddy2api-panel` 的任何源码或二进制产物，仅通过标准 OpenAI 兼容 HTTP 接口与本地配置约定进行可选对接。如需使用对应后端，请前往上述上游仓库按其开源协议与合规条款自行部署。
 
 ## License
 

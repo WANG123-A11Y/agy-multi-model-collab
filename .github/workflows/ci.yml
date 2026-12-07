@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: pip install -r scripts/requirements.txt
+
+      - name: Validate JSON manifests and syntax
+        run: |
+          python -c "import json, pathlib; [json.loads(pathlib.Path(p).read_text(encoding='utf-8')) for p in ('plugin.json', 'mcp_config.json', 'ui/package.json', 'scripts/teams.example.json')]"
+          python -m py_compile scripts/server.py tests/test_server.py
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: MCP stdio handshake smoke test
+        run: |
+          python - <<'PY'
+          import asyncio, tempfile, sys
+          from pathlib import Path
+          from mcp import ClientSession, StdioServerParameters
+          from mcp.client.stdio import stdio_client
+
+          async def main():
+              with tempfile.TemporaryDirectory() as td:
+                  params = StdioServerParameters(
+                      command=sys.executable,
+                      args=["scripts/server.py", "--data-dir", td],
+                  )
+                  async with stdio_client(params) as (read, write):
+                      async with ClientSession(read, write) as session:
+                          await session.initialize()
+                          tools = await session.list_tools()
+                          names = {t.name for t in tools.tools}
+                          assert "ask_anthropic" in names, f"missing ask_anthropic in {names}"
+                          assert "run_team" in names
+                          assert "open_quota_panel" in names
+                          assert (Path(td) / "bridge.env").is_file()
+                          resources = await session.list_resources()
+                          assert any(str(r.uri) == "ui://multi-model-bridge/quota.html" for r in resources.resources)
+                          print(f"MCP handshake OK: {len(names)} tools, {len(resources.resources)} UI resource(s)")
+
+          asyncio.run(main())
+          PY

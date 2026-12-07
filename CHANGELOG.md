@@ -1,5 +1,17 @@
 # Changelog
 
+## [v1.1.0] - 2026-12-07
+
+### Added
+- **原生 Anthropic Messages API 后端（`ask_anthropic` / `anthropic:<model>` / `claude:<model>`）**：完整支持 SSE 流式输出、thinking 块解析、真实 input/output token 统计、超时保底与 429/529 轻量重试；支持官方端点与标准 Anthropic 兼容网关。
+- **与 Antigravity 内置 Claude / Gemini 额度的合规联动指南**：在 `SKILL.md` 与 `README.md` 明确单会话原生子智能体并行、`/swarm` 指定反重力内置 Claude 额度，以及自有 Anthropic API 直连三种合规协作方式。
+- **外置 `teams.json` 热自定义 + 动态已配后端自动选路**：支持在 `${PLUGIN_DATA}/teams.json` 自定义团队与多级 `fallbacks` 路由链（提供 `scripts/teams.example.json` 模板）；未配置本地网关的外部用户调用任意预设团会自动路由到本机已配的 API 后端，不再大面积报错。
+- **TTFB 首字超时熔断与多级容灾**：主路线超过 30s 无首字输出自动熔断切换备线，防止单点卡死烧完总预算；新增 `429 / 502 / 503` 短退避重试与全平台 `stream_options` 真实用量统计（遇不支持的网关自动回退剥离）。
+- **代码/论文审查增强**：`file_paths` 新增 `path:start-end` 行号切片与 UTF-8 安全截断；`run_team` / `multi_model_review` 新增 `git_diff=True` 只读变更审查；`run_team` 新增 `output_format="structured"` 规范化输出模式。
+- **敏感文件防外泄护栏**：`_attach_files` 自动拦截 `.env*`、`bridge.env`、`*.pem`、`*.key`、`id_rsa`、`auths/*` 等凭据路径，阻止误发至第三方云模型。
+- **看板智能按需展示与性能优化**：默认隐藏未配置/禁用后端卡片并提供右上角「显示全部 / 仅看已配置」切换；新增 Anthropic 卡片；新增 `ENABLE_CODEX=0` 默认关闭 Codex 子进程探测与 `WB2API_MAX_CONCURRENCY` 可配置并发；消除 `usage_log.jsonl` 重复读取并加入 2MB 自动轮转。
+- **自动化测试与 CI**：新增 `tests/test_server.py` 单元测试与 `.github/workflows/ci.yml`。
+
 ## [v1.0.0] - 2026-12-06
 
 ### Added

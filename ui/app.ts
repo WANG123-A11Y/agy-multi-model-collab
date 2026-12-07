@@ -23,6 +23,14 @@ type CodexWindow = {
 type QuotaSnapshot = {
   generated_at: string;
   local_time: string;
+  config_info?: {
+    env_file: string;
+    env_exists: boolean;
+    teams_file: string;
+    teams_custom: boolean;
+    teams_note: string;
+    enable_codex: boolean;
+  };
   deepseek: {
     configured: boolean;
     status: string;
@@ -31,7 +39,18 @@ type QuotaSnapshot = {
     balances: BalanceInfo[];
     error: string;
   };
+  anthropic?: {
+    configured: boolean;
+    status: string;
+    base_url: string;
+    default_model: string;
+    model_count: number;
+    detail: string;
+    today_calls: number;
+    today_tokens: number;
+  };
   codex: {
+    enabled?: boolean;
     installed: boolean;
     login_status: string;
     plan_type: string;
@@ -42,6 +61,7 @@ type QuotaSnapshot = {
     rate_limit_reached_type?: string | null;
   };
   ourfreemodel: {
+    configured?: boolean;
     listening: boolean;
     base_url: string;
     key_set: boolean;
@@ -75,6 +95,7 @@ type QuotaSnapshot = {
     }>;
   };
   wb2api?: {
+    configured?: boolean;
     listening: boolean;
     base_url: string;
     panel_url: string;
@@ -137,6 +158,7 @@ type QuotaSnapshot = {
 
 let currentSnap: QuotaSnapshot | null = null;
 let activeTab: 'models' | 'bridge' | 'teams' = 'models';
+let showUnconfigured = false;
 let isRefreshing = false;
 let lastError = '';
 
@@ -213,6 +235,7 @@ function renderCodexBar(label: string, win: CodexWindow | null): string {
 
 function renderDeepSeekCard(snap: QuotaSnapshot): string {
   const ds = snap.deepseek;
+  if (!ds.configured && !showUnconfigured) return '';
   const ok = ds.status === 'ok' && ds.is_available;
   const badge = !ds.configured
     ? `<span class="badge warn">未配置</span>`
@@ -258,8 +281,62 @@ function renderDeepSeekCard(snap: QuotaSnapshot): string {
   `;
 }
 
+function renderAnthropicCard(snap: QuotaSnapshot): string {
+  const ant = snap.anthropic;
+  if (!ant) return '';
+  if (!ant.configured && !showUnconfigured) return '';
+  const badge = !ant.configured
+    ? `<span class="badge warn">未配置</span>`
+    : ant.status === 'ok'
+      ? `<span class="badge ok">在线${ant.model_count ? ` · ${ant.model_count} 模型` : ''}</span>`
+      : ant.status === 'configured'
+        ? `<span class="badge ok">已配置</span>`
+        : `<span class="badge danger">异常</span>`;
+
+  const body = !ant.configured
+    ? `<div class="muted small">在 <code>bridge.env</code> 填写 <code>ANTHROPIC_API_KEY</code>（可选 <code>ANTHROPIC_BASE_URL</code>）即可直连 Claude 家族；也可通过 Antigravity 原生子智能体 / <code>/swarm</code> 合法联动内置 Claude 额度。</div>`
+    : `
+      <div class="kv-row">
+        <span>今日调用 <strong>${ant.today_calls} 次</strong></span>
+        <span>今日 Token <strong>${fmtNum(ant.today_tokens)}</strong></span>
+      </div>
+      ${ant.detail ? `<div class="muted small">${esc(ant.detail)}</div>` : ''}
+      <div class="pill-row">
+        <span class="chip">anthropic:${esc(ant.default_model)}</span>
+      </div>
+    `;
+
+  return `
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <div class="card-title">Anthropic Messages API (Claude)</div>
+          <div class="card-sub">${esc(ant.base_url)}</div>
+        </div>
+        ${badge}
+      </div>
+      ${body}
+    </section>
+  `;
+}
+
 function renderCodexCard(snap: QuotaSnapshot): string {
   const cx = snap.codex;
+  if (!cx.enabled && !showUnconfigured) return '';
+  if (!cx.enabled) {
+    return `
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <div class="card-title">ChatGPT / Codex CLI</div>
+            <div class="card-sub">可选后端（默认关闭）</div>
+          </div>
+          <span class="badge warn">已隐藏</span>
+        </div>
+        <div class="muted small">${esc(cx.login_status)}</div>
+      </section>
+    `;
+  }
   const loggedIn = cx.login_status.toLowerCase().includes('logged in');
   const plan = cx.plan_type ? cx.plan_type.toUpperCase() : 'CLI';
   const badge = !cx.installed
@@ -299,6 +376,7 @@ function renderCodexCard(snap: QuotaSnapshot): string {
 function renderWb2apiCard(snap: QuotaSnapshot): string {
   const wb = snap.wb2api;
   if (!wb) return '';
+  if (!wb.configured && !wb.listening && !showUnconfigured) return '';
   const badge = wb.listening
     ? `<span class="badge ok">在线 · ${wb.model_count} 模型</span>`
     : `<span class="badge warn">未运行</span>`;
@@ -387,9 +465,10 @@ function renderExtraProvidersCard(snap: QuotaSnapshot): string {
 
 function renderOfmCard(snap: QuotaSnapshot): string {
   const ofm = snap.ourfreemodel;
+  if (!ofm.configured && !ofm.listening && !showUnconfigured) return '';
   const badge = ofm.listening
     ? `<span class="badge ok">在线 · ${ofm.model_count} 模型</span>`
-    : `<span class="badge danger">未监听</span>`;
+    : `<span class="badge warn">未监听</span>`;
 
   const provRows = ofm.providers
     .filter((p) => p.enabled || p.today_requests > 0)
@@ -404,20 +483,18 @@ function renderOfmCard(snap: QuotaSnapshot): string {
             : `剩 ${fmtDuration(p.expires_in_sec)}`;
       const cdTxt =
         p.active_cooldowns.length > 0 ? `冷却 ${p.active_cooldowns.length} 模型` : '';
-      const isActiveMain = p.provider === 'qodercn' || p.provider === 'loomy';
-      const statusCls =
-        isActiveMain && !expExpired && !cdTxt && p.today_errors === 0
-          ? 'ok'
-          : expExpired || cdTxt || p.today_errors > 0
-            ? 'warn'
-            : 'neutral';
+      const healthy = p.enabled && !expExpired && !cdTxt && p.today_errors === 0;
+      const statusCls = healthy
+        ? 'ok'
+        : expExpired || cdTxt || p.today_errors > 0
+          ? 'warn'
+          : 'neutral';
       const rightMeta = cdTxt || (p.today_requests > 0 ? `今日 ${p.today_requests} 次 / ${fmtNum(p.today_tokens)} tok` : expTxt);
       return `
         <div class="prov-item">
           <div class="prov-left">
             <span class="dot dot-${statusCls}"></span>
             <strong>${esc(p.provider)}</strong>
-            ${isActiveMain ? '<span class="mini-tag">主力</span>' : ''}
           </div>
           <div class="prov-right muted small" title="${esc(expTxt)} ${esc(p.checkin)}">${esc(rightMeta)}</div>
         </div>
@@ -546,6 +623,32 @@ function render(): void {
     return;
   }
 
+  const cardsHtml = [
+    renderDeepSeekCard(currentSnap),
+    renderAnthropicCard(currentSnap),
+    renderWb2apiCard(currentSnap),
+    renderOfmCard(currentSnap),
+    renderExtraProvidersCard(currentSnap),
+    renderCodexCard(currentSnap),
+  ]
+    .filter(Boolean)
+    .join('');
+
+  const emptyGuide = !cardsHtml
+    ? `<section class="card">
+        <div class="card-title">尚未检测到已配置的外部后端</div>
+        <div class="muted small">
+          请在 <code>${esc(currentSnap.config_info?.env_file || 'bridge.env')}</code> 中填入任意一个平台的 API Key（推荐阿里云百炼 <code>DASHSCOPE_API_KEY</code>、魔搭社区 <code>MODELSCOPE_API_KEY</code>、<code>DEEPSEEK_API_KEY</code> 或 <code>ANTHROPIC_API_KEY</code>），保存后点击右上角「立即刷新」即刻生效。
+        </div>
+      </section>`
+    : '';
+
+  const cfgMeta = currentSnap.config_info
+    ? `<div class="muted tiny">配置：<code>${esc(currentSnap.config_info.env_file)}</code>${
+        currentSnap.config_info.teams_custom ? ` · 已加载自定义 <code>teams.json</code>` : ''
+      }</div>`
+    : '';
+
   root.innerHTML = `
     <div class="wrap">
       <header class="topbar">
@@ -553,16 +656,13 @@ function render(): void {
           <h1>多模型额度看板</h1>
           <div class="muted small">更新于 ${esc(currentSnap.local_time)}</div>
         </div>
-        <button id="btn-refresh" class="btn" ${isRefreshing ? 'disabled' : ''}>${isRefreshing ? '刷新中…' : '立即刷新'}</button>
+        <div style="display:flex;gap:6px;align-items:center">
+          <button id="btn-toggle-unconf" class="btn">${showUnconfigured ? '仅看已配置' : '显示全部'}</button>
+          <button id="btn-refresh" class="btn" ${isRefreshing ? 'disabled' : ''}>${isRefreshing ? '刷新中…' : '立即刷新'}</button>
+        </div>
       </header>
       ${lastError ? `<div class="err-box">${esc(lastError)}</div>` : ''}
-      <div class="grid">
-        ${renderDeepSeekCard(currentSnap)}
-        ${renderWb2apiCard(currentSnap)}
-        ${renderCodexCard(currentSnap)}
-        ${renderOfmCard(currentSnap)}
-        ${renderExtraProvidersCard(currentSnap)}
-      </div>
+      ${cardsHtml ? `<div class="grid">${cardsHtml}</div>` : emptyGuide}
       <section class="card details-card">
         <div class="tabs">
           <button class="tab ${activeTab === 'models' ? 'active' : ''}" data-tab="models">今日模型明细</button>
@@ -571,6 +671,7 @@ function render(): void {
         </div>
         <div class="tab-body">${renderTabBody(currentSnap)}</div>
       </section>
+      ${cfgMeta}
     </div>
   `;
   bindEvents();
@@ -581,6 +682,13 @@ function bindEvents(): void {
   if (btn) {
     btn.addEventListener('click', () => {
       void refreshLive();
+    });
+  }
+  const toggleBtn = document.getElementById('btn-toggle-unconf');
+  if (toggleBtn) {
+    toggleBtn.addEventListener('click', () => {
+      showUnconfigured = !showUnconfigured;
+      render();
     });
   }
   document.querySelectorAll<HTMLButtonElement>('.tab').forEach((el) => {
@@ -594,7 +702,7 @@ function bindEvents(): void {
   });
 }
 
-const app = new App({ name: 'Multi-Model Quota', version: '1.0.0' }, {});
+const app = new App({ name: 'Multi-Model Quota', version: '1.1.0' }, {});
 
 async function refreshLive(): Promise<void> {
   if (isRefreshing) return;

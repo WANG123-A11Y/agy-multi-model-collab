@@ -20,6 +20,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -36,7 +37,7 @@ from mcp.types import CallToolResult, TextContent
 BASE_DIR = Path(__file__).resolve().parent
 
 
-def _resolve_runtime_paths() -> tuple[Path, Path]:
+def _resolve_runtime_paths() -> tuple[Path, Path, Path]:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--data-dir", default="")
     known, _ = parser.parse_known_args(sys.argv[1:])
@@ -58,10 +59,12 @@ def _resolve_runtime_paths() -> tuple[Path, Path]:
             except OSError:
                 pass
     usage_file = data_dir / "usage_log.jsonl"
-    return env_file, usage_file
+    teams_override = os.environ.get("TEAMS_CONFIG_PATH", "").strip()
+    teams_file = Path(teams_override).expanduser().resolve() if teams_override else (data_dir / "teams.json")
+    return env_file, usage_file, teams_file
 
 
-ENV_FILE, USAGE_LOG_FILE = _resolve_runtime_paths()
+ENV_FILE, USAGE_LOG_FILE, TEAMS_FILE = _resolve_runtime_paths()
 QUOTA_HTML_FILE = BASE_DIR / "quota_app.html"
 QUOTA_APP_URI = "ui://multi-model-bridge/quota.html"
 
@@ -77,10 +80,32 @@ QUOTA_PANE_META: dict[str, Any] = {
 APP_AND_MODEL_META: dict[str, Any] = {"ui": {"visibility": ["app", "model"]}}
 
 DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1"
+DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com"
+DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-6"
 DEFAULT_OURFREEMODEL_BASE_URL = "http://127.0.0.1:18326/v1"
 DEFAULT_WB2API_BASE_URL = "http://127.0.0.1:7863/v1"
 DEFAULT_WB2API_DIR = ""
 _WB2API_SEM: asyncio.Semaphore | None = None
+_WB2API_SEM_LIMIT: int = 0
+_STREAM_USAGE_PROVIDERS = {
+    "deepseek",
+    "dashscope",
+    "modelscope",
+    "siliconflow",
+    "zhipu",
+    "openrouter",
+    "groq",
+}
+_USAGE_LOG_MAX_BYTES = 2 * 1024 * 1024
+_USAGE_LOG_KEEP_LINES = 2000
+_SENSITIVE_NAME_RE = re.compile(
+    r"(^|/)(?:\.env(?:\.[^/]+)?|bridge\.env|.*\.pem|.*\.key|.*\.p12|.*\.pfx|"
+    r"id_rsa(?:\.pub)?|id_ed25519(?:\.pub)?|\.netrc|\.npmrc|\.pypirc|"
+    r"credentials(?:\.[^/]+)?|.*secret.*|.*credential.*|auth\.json)$",
+    re.IGNORECASE,
+)
+_SENSITIVE_DIR_PARTS = {".ssh", ".aws", ".gnupg", ".codex", "auths"}
+_LINE_SLICE_RE = re.compile(r"^(.*):(\d+)-(\d+)$")
 
 EXTRA_PROVIDERS: dict[str, dict[str, str]] = {
     "modelscope": {
@@ -143,10 +168,39 @@ EXTRA_PROVIDERS: dict[str, dict[str, str]] = {
 
 
 def _get_wb2api_sem() -> asyncio.Semaphore:
-    global _WB2API_SEM
-    if _WB2API_SEM is None:
-        _WB2API_SEM = asyncio.Semaphore(2)
+    global _WB2API_SEM, _WB2API_SEM_LIMIT
+    raw_lim = _get_cfg("WB2API_MAX_CONCURRENCY", "2")
+    try:
+        limit = max(1, min(int(raw_lim), 16))
+    except ValueError:
+        limit = 2
+    if _WB2API_SEM is None or _WB2API_SEM_LIMIT != limit:
+        _WB2API_SEM = asyncio.Semaphore(limit)
+        _WB2API_SEM_LIMIT = limit
     return _WB2API_SEM
+
+
+def _is_truthy(val: str) -> bool:
+    return val.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _codex_enabled() -> bool:
+    return _is_truthy(_get_cfg("ENABLE_CODEX", "0"))
+
+
+# Auto-fallback pool used when a team member's primary/explicit fallbacks are not configured locally.
+_AUTO_FALLBACK_ROUTES: list[str] = [
+    "dashscope:qwen4-max",
+    "dashscope:deepseek-v4-pro",
+    "modelscope:deepseek-ai/DeepSeek-V4-Pro-0813",
+    "modelscope:Qwen/Qwen4-35B-A3B",
+    "deepseek:deepseek-v4-pro",
+    "anthropic:claude-sonnet-4-6",
+    "zhipu:glm-4-flash",
+    "siliconflow:deepseek-ai/DeepSeek-V3",
+    "groq:llama-3.3-70b-versatile",
+    "openrouter:deepseek/deepseek-chat-v3-0324:free",
+]
 
 # Curated preset multi-model teams (100% live-verified active roster).
 # Each member has: role, target (primary route), optional fallback (auto-used if primary fails/offline), and system prompt.
@@ -442,10 +496,72 @@ mcp = FastMCP(
     name="multi-model-bridge",
     instructions=(
         "Call external AI models configured locally by the user for second opinions, "
-        "cross-reviews, and parallel multi-model analysis: ChatGPT via Codex CLI, "
-        "official DeepSeek API, DeepSeek Harness our-free-model gateway, and WorkBuddy2API (wb2api)."
+        "cross-reviews, and parallel multi-model analysis: Official DeepSeek API, "
+        "Anthropic Messages API (Claude), ModelScope, Alibaba DashScope, OpenAI-compatible cloud providers, "
+        "DeepSeek Harness our-free-model gateway, WorkBuddy2API (wb2api), and opt-in Codex CLI."
     ),
 )
+
+
+def _load_teams() -> tuple[dict[str, dict[str, Any]], str]:
+    """Return merged preset teams (built-in defaults + optional external `teams.json`) and status message."""
+    merged: dict[str, dict[str, Any]] = {
+        tid: {
+            "title": str(info["title"]),
+            "description": str(info["description"]),
+            "members": [dict(m) for m in info["members"]],
+        }
+        for tid, info in TEAMS.items()
+    }
+    if not TEAMS_FILE.is_file():
+        return merged, ""
+    try:
+        raw = json.loads(TEAMS_FILE.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        return merged, f"teams.json load error ({exc}); using built-in defaults"
+    if not isinstance(raw, dict):
+        return merged, "teams.json must be a JSON object keyed by team id; using built-in defaults"
+    custom_count = 0
+    for tid, cfg in raw.items():
+        if not isinstance(tid, str) or not isinstance(cfg, dict):
+            continue
+        members = cfg.get("members")
+        if not isinstance(members, list) or not members:
+            continue
+        valid_members: list[dict[str, Any]] = []
+        for m in members:
+            if isinstance(m, dict) and m.get("role") and m.get("target") and m.get("system"):
+                valid_members.append(dict(m))
+        if not valid_members:
+            continue
+        merged[tid.strip().lower()] = {
+            "title": str(cfg.get("title") or tid),
+            "description": str(cfg.get("description") or ""),
+            "members": valid_members,
+        }
+        custom_count += 1
+    return merged, f"loaded {custom_count} custom team(s) from {TEAMS_FILE.name}"
+
+
+def _is_spec_configured(spec: str) -> bool:
+    """Fast local pre-check so run_team skips unconfigured providers without waiting."""
+    raw = spec.strip()
+    lower = raw.lower()
+    if lower == "codex" or lower.startswith("codex:"):
+        return bool(_resolve_codex_cmd())
+    if lower == "deepseek" or lower.startswith("deepseek:"):
+        return bool(_get_cfg("DEEPSEEK_API_KEY"))
+    if lower in ("anthropic", "claude") or lower.startswith("anthropic:") or lower.startswith("claude:"):
+        return bool(_get_cfg("ANTHROPIC_API_KEY"))
+    if lower.startswith("wb2api:") or lower.startswith("wb:"):
+        return bool(_get_cfg("WB2API_API_KEY") or _get_cfg("WB2API_DIR"))
+    if lower.startswith("ourfreemodel:") or lower.startswith("ofm:"):
+        return bool(_get_cfg("OURFREEMODEL_API_KEY") or (Path.home() / ".dsh" / "channel-pack").is_dir())
+    if ":" in raw:
+        prefix = raw.split(":", 1)[0].strip().lower()
+        if prefix in EXTRA_PROVIDERS:
+            return bool(_get_cfg(EXTRA_PROVIDERS[prefix]["env_key"]))
+    return False
 
 
 def _parse_env_file(path: Path) -> dict[str, str]:
@@ -510,6 +626,12 @@ def _log_usage(
         "error": error[:180] if error else "",
     }
     try:
+        if USAGE_LOG_FILE.is_file() and USAGE_LOG_FILE.stat().st_size > _USAGE_LOG_MAX_BYTES:
+            lines = USAGE_LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
+            trimmed = "\n".join(lines[-_USAGE_LOG_KEEP_LINES:]) + "\n"
+            tmp_log = USAGE_LOG_FILE.with_suffix(".jsonl.tmp")
+            tmp_log.write_text(trimmed, encoding="utf-8")
+            tmp_log.replace(USAGE_LOG_FILE)
         with USAGE_LOG_FILE.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, ensure_ascii=False) + "\n")
     except OSError:
@@ -544,6 +666,43 @@ def _resolve_codex_cmd() -> list[str] | None:
     return [str(cand_path)]
 
 
+def _is_sensitive_path(p: Path) -> bool:
+    """Block obvious secret/credential files from ever being sent to external LLM APIs."""
+    try:
+        resolved = p.expanduser().resolve()
+    except OSError:
+        resolved = p
+    if resolved == ENV_FILE:
+        return True
+    parts_lower = {part.lower() for part in resolved.parts}
+    if parts_lower & _SENSITIVE_DIR_PARTS:
+        return True
+    posix_path = resolved.as_posix()
+    return bool(_SENSITIVE_NAME_RE.search(posix_path))
+
+
+def _safe_utf8_truncate(raw: bytes, limit: int) -> tuple[bytes, bool]:
+    if len(raw) <= limit:
+        return raw, False
+    cut = limit
+    # Backtrack up to 3 bytes if `cut` lands inside a UTF-8 continuation byte (0b10xxxxxx).
+    while cut > 0 and (raw[cut] & 0xC0) == 0x80 and (limit - cut) < 4:
+        cut -= 1
+    return raw[:cut], True
+
+
+def _parse_file_spec(raw_spec: str) -> tuple[Path, int | None, int | None]:
+    """Parse `path` or `path:start-end` (1-based inclusive line range), preserving Windows drive letters."""
+    text = raw_spec.strip()
+    m = _LINE_SLICE_RE.match(text)
+    if m and m.group(1):
+        base = Path(m.group(1))
+        start_l = max(1, int(m.group(2)))
+        end_l = max(start_l, int(m.group(3)))
+        return base, start_l, end_l
+    return Path(text), None, None
+
+
 def _attach_files(
     prompt: str,
     file_paths: list[str] | None,
@@ -554,31 +713,69 @@ def _attach_files(
         return prompt
     blocks: list[str] = []
     used_bytes = 0
-    for raw_path in file_paths:
-        p = Path(raw_path)
+    for raw_spec in file_paths:
+        p, start_l, end_l = _parse_file_spec(raw_spec)
+        if _is_sensitive_path(p):
+            blocks.append(
+                f'<file path="{raw_spec}" blocked="sensitive file blocked by security policy (never sent to external APIs)" />'
+            )
+            continue
         if not p.is_file():
-            blocks.append(f'<file path="{raw_path}" error="not found" />')
+            blocks.append(f'<file path="{raw_spec}" error="not found" />')
             continue
         try:
             raw = p.read_bytes()
         except OSError as exc:
-            blocks.append(f'<file path="{raw_path}" error="{exc}" />')
+            blocks.append(f'<file path="{raw_spec}" error="{exc}" />')
             continue
         if b"\x00" in raw[:4096]:
-            blocks.append(f'<file path="{raw_path}" error="binary file skipped" />')
+            blocks.append(f'<file path="{raw_spec}" error="binary file skipped" />')
             continue
         remaining = max_total_bytes - used_bytes
         if remaining <= 0:
-            blocks.append(f'<file path="{raw_path}" error="omitted: total size budget exceeded" />')
+            blocks.append(f'<file path="{raw_spec}" error="omitted: total size budget exceeded" />')
             continue
+        range_attr = ""
+        if start_l is not None and end_l is not None:
+            all_lines = raw.decode("utf-8", errors="replace").splitlines()
+            sliced = all_lines[start_l - 1 : end_l]
+            numbered = "\n".join(f"{idx}: {ln}" for idx, ln in enumerate(sliced, start=start_l))
+            raw = numbered.encode("utf-8")
+            range_attr = f' lines="{start_l}-{min(end_l, len(all_lines))}"'
         limit = min(max_file_bytes, remaining)
-        truncated = len(raw) > limit
-        chunk = raw[:limit]
+        chunk, truncated = _safe_utf8_truncate(raw, limit)
         used_bytes += len(chunk)
         content = chunk.decode("utf-8", errors="replace")
         note = " [TRUNCATED]" if truncated else ""
-        blocks.append(f'<file path="{raw_path}"{note}>\n{content}\n</file>')
+        blocks.append(f'<file path="{p}"{range_attr}{note}>\n{content}\n</file>')
     return "\n\n".join(blocks) + "\n\n" + prompt
+
+
+async def _collect_git_diff(workdir: str, max_bytes: int = 60_000) -> str:
+    """Collect unstaged + staged git diff in read-only mode for fast code reviews."""
+    cwd = Path(workdir.strip()).expanduser() if workdir.strip() else Path.cwd()
+    if not cwd.is_dir():
+        return f'<git_diff error="workdir not found: {workdir}" />'
+    chunks: list[str] = []
+    for label, args in (("staged", ["git", "diff", "--cached"]), ("unstaged", ["git", "diff"])):
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *args,
+                cwd=str(cwd),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            out_b, _err_b = await asyncio.wait_for(proc.communicate(), timeout=10)
+            if proc.returncode == 0 and out_b.strip():
+                chunks.append(f"### git diff ({label})\n{out_b.decode('utf-8', errors='replace')}")
+        except Exception as exc:
+            chunks.append(f"### git diff ({label}) error: {exc}")
+    if not chunks:
+        return '<git_diff note="working tree has no staged or unstaged diff" />'
+    combined = "\n\n".join(chunks).encode("utf-8")
+    cut_b, trunc = _safe_utf8_truncate(combined, max_bytes)
+    note = " [TRUNCATED]" if trunc else ""
+    return f'<git_diff workdir="{cwd}"{note}>\n{cut_b.decode("utf-8", errors="replace")}\n</git_diff>'
 
 
 async def _run_codex_exec(
@@ -686,6 +883,7 @@ async def _call_openai_compat(
     temperature: float | None = None,
     max_tokens: int | None = None,
     timeout_sec: int = 120,
+    first_token_timeout_sec: int = 0,
     skip_temperature_for_reasoner: bool = False,
 ) -> str:
     endpoint = _normalize_openai_endpoint(base_url, "/chat/completions")
@@ -699,6 +897,7 @@ async def _call_openai_compat(
     messages.append({"role": "user", "content": _attach_files(prompt, file_paths)})
 
     total_timeout = max(15, min(int(timeout_sec), 300))
+    ttfb_limit = max(8, min(int(first_token_timeout_sec), total_timeout)) if first_token_timeout_sec > 0 else 0
     if provider_label == "deepseek":
         provider_short = "deepseek"
     elif provider_label.startswith("wb2api"):
@@ -713,7 +912,7 @@ async def _call_openai_compat(
         "messages": messages,
         "stream": True,
     }
-    if provider_short == "deepseek":
+    if provider_short in _STREAM_USAGE_PROVIDERS:
         payload["stream_options"] = {"include_usage": True}
     if reasoning_effort.strip() and provider_short == "wb2api":
         payload["reasoning_effort"] = reasoning_effort.strip()
@@ -730,93 +929,117 @@ async def _call_openai_compat(
     usage: dict[str, Any] = {}
     returned_model = model
     timed_out_partial = False
+    ttfb_timed_out = False
+
+    client_timeout = httpx.Timeout(
+        connect=12.0,
+        read=min(65.0, float(ttfb_limit or total_timeout)),
+        write=30.0,
+        pool=12.0,
+    )
 
     try:
-        client_timeout = httpx.Timeout(
-            connect=12.0,
-            read=min(65.0, float(total_timeout)),
-            write=30.0,
-            pool=12.0,
-        )
         async with httpx.AsyncClient(
             timeout=client_timeout,
             trust_env=not _is_loopback_url(endpoint),
         ) as client:
-            async with client.stream("POST", endpoint, headers=headers, json=payload) as resp:
-                if resp.status_code >= 400:
-                    raw_err = await resp.aread()
-                    body_preview = raw_err.decode("utf-8", errors="replace")[:1200].strip()
-                    latency_ms = int((time.perf_counter() - t0) * 1000)
-                    _log_usage(
-                        provider=provider_short,
-                        model=model,
-                        ok=False,
-                        latency_ms=latency_ms,
-                        error=f"HTTP {resp.status_code}: {body_preview}",
-                    )
-                    return f"ERROR [{provider_label}] HTTP {resp.status_code} ({model}):\n{body_preview}"
-
-                ctype = (resp.headers.get("content-type") or "").lower()
-                if "application/json" in ctype and "event-stream" not in ctype:
-                    raw_body = await resp.aread()
-                    try:
-                        data = json.loads(raw_body.decode("utf-8", errors="replace"))
-                    except ValueError:
+            for attempt in range(2):
+                async with client.stream("POST", endpoint, headers=headers, json=payload) as resp:
+                    if resp.status_code >= 400:
+                        raw_err = await resp.aread()
+                        body_preview = raw_err.decode("utf-8", errors="replace")[:1200].strip()
+                        # Auto-strip stream_options on HTTP 400 if a third-party gateway rejects it
+                        if resp.status_code == 400 and "stream_options" in payload and attempt == 0:
+                            payload.pop("stream_options", None)
+                            continue
+                        # Brief backoff retry once on transient 429 / 502 / 503 if budget remains
+                        if resp.status_code in (429, 502, 503) and attempt == 0 and (deadline - time.monotonic()) > 12:
+                            await asyncio.sleep(1.5)
+                            continue
                         latency_ms = int((time.perf_counter() - t0) * 1000)
-                        _log_usage(provider=provider_short, model=model, ok=False, latency_ms=latency_ms, error="Non-JSON response")
-                        return f"ERROR [{provider_label}]: Non-JSON response:\n{raw_body.decode('utf-8', errors='replace')[:1200]}"
-                    choices = data.get("choices") or []
-                    if choices:
-                        msg = choices[0].get("message") or {}
-                        if msg.get("content"):
-                            content_parts.append(str(msg["content"]))
-                        if msg.get("reasoning_content"):
-                            reasoning_parts.append(str(msg["reasoning_content"]))
-                    usage = data.get("usage") or {}
-                    returned_model = str(data.get("model") or model)
-                else:
-                    line_iter = resp.aiter_lines()
-                    while True:
-                        rem = deadline - time.monotonic()
-                        if rem <= 0:
-                            timed_out_partial = True
-                            break
+                        _log_usage(
+                            provider=provider_short,
+                            model=model,
+                            ok=False,
+                            latency_ms=latency_ms,
+                            error=f"HTTP {resp.status_code}: {body_preview}",
+                        )
+                        return f"ERROR [{provider_label}] HTTP {resp.status_code} ({model}):\n{body_preview}"
+
+                    ctype = (resp.headers.get("content-type") or "").lower()
+                    if "application/json" in ctype and "event-stream" not in ctype:
+                        raw_body = await resp.aread()
                         try:
-                            line = await asyncio.wait_for(line_iter.__anext__(), timeout=rem)
-                        except StopAsyncIteration:
-                            break
-                        except (asyncio.TimeoutError, httpx.ReadTimeout):
-                            timed_out_partial = True
-                            break
-                        if not line:
-                            continue
-                        if line.startswith("data:"):
-                            data_str = line[5:].strip()
-                        else:
-                            continue
-                        if not data_str or data_str == "[DONE]":
-                            if data_str == "[DONE]":
-                                break
-                            continue
-                        try:
-                            chunk = json.loads(data_str)
+                            data = json.loads(raw_body.decode("utf-8", errors="replace"))
                         except ValueError:
-                            continue
-                        if isinstance(chunk, dict):
-                            if chunk.get("model"):
-                                returned_model = str(chunk["model"])
-                            if isinstance(chunk.get("usage"), dict) and chunk["usage"]:
-                                usage = chunk["usage"]
-                            choices = chunk.get("choices") or []
-                            if choices and isinstance(choices[0], dict):
-                                delta = choices[0].get("delta") or choices[0].get("message") or {}
-                                if isinstance(delta, dict):
-                                    ct = delta.get("content")
-                                    if ct:
-                                        content_parts.append(str(ct))
-                                    rc = delta.get("reasoning_content") or delta.get("reasoning")
-                                    if rc:
-                                        reasoning_parts.append(str(rc))
+                            latency_ms = int((time.perf_counter() - t0) * 1000)
+                            _log_usage(provider=provider_short, model=model, ok=False, latency_ms=latency_ms, error="Non-JSON response")
+                            return f"ERROR [{provider_label}]: Non-JSON response:\n{raw_body.decode('utf-8', errors='replace')[:1200]}"
+                        choices = data.get("choices") or []
+                        if choices:
+                            msg = choices[0].get("message") or {}
+                            if msg.get("content"):
+                                content_parts.append(str(msg["content"]))
+                            if msg.get("reasoning_content"):
+                                reasoning_parts.append(str(msg["reasoning_content"]))
+                        usage = data.get("usage") or {}
+                        returned_model = str(data.get("model") or model)
+                    else:
+                        line_iter = resp.aiter_lines()
+                        first_token_deadline = (time.monotonic() + ttfb_limit) if ttfb_limit else deadline
+                        got_first_token = False
+                        while True:
+                            now_m = time.monotonic()
+                            rem = deadline - now_m
+                            if rem <= 0:
+                                timed_out_partial = True
+                                break
+                            wait_cap = rem if got_first_token else min(rem, first_token_deadline - now_m)
+                            if wait_cap <= 0:
+                                ttfb_timed_out = True
+                                timed_out_partial = True
+                                break
+                            try:
+                                line = await asyncio.wait_for(line_iter.__anext__(), timeout=wait_cap)
+                            except StopAsyncIteration:
+                                break
+                            except (asyncio.TimeoutError, httpx.ReadTimeout):
+                                if not got_first_token and ttfb_limit:
+                                    ttfb_timed_out = True
+                                timed_out_partial = True
+                                break
+                            if not line:
+                                continue
+                            if line.startswith("data:"):
+                                data_str = line[5:].strip()
+                            else:
+                                continue
+                            if not data_str or data_str == "[DONE]":
+                                if data_str == "[DONE]":
+                                    break
+                                continue
+                            try:
+                                chunk = json.loads(data_str)
+                            except ValueError:
+                                continue
+                            if isinstance(chunk, dict):
+                                if chunk.get("model"):
+                                    returned_model = str(chunk["model"])
+                                if isinstance(chunk.get("usage"), dict) and chunk["usage"]:
+                                    usage = chunk["usage"]
+                                choices = chunk.get("choices") or []
+                                if choices and isinstance(choices[0], dict):
+                                    delta = choices[0].get("delta") or choices[0].get("message") or {}
+                                    if isinstance(delta, dict):
+                                        ct = delta.get("content")
+                                        if ct:
+                                            got_first_token = True
+                                            content_parts.append(str(ct))
+                                        rc = delta.get("reasoning_content") or delta.get("reasoning")
+                                        if rc:
+                                            got_first_token = True
+                                            reasoning_parts.append(str(rc))
+                break
     except httpx.ConnectError:
         _log_usage(provider=provider_short, model=model, ok=False, latency_ms=int((time.perf_counter() - t0) * 1000), error="Connection refused")
         return (
@@ -824,6 +1047,8 @@ async def _call_openai_compat(
             "Check that the service is running and the URL is correct."
         )
     except httpx.TimeoutException:
+        if not content_parts and not reasoning_parts and ttfb_limit:
+            ttfb_timed_out = True
         timed_out_partial = True
     except httpx.HTTPError as exc:
         if not content_parts:
@@ -836,6 +1061,10 @@ async def _call_openai_compat(
     reasoning = "".join(reasoning_parts).strip()
 
     if timed_out_partial and not content:
+        if ttfb_timed_out and not reasoning:
+            err_msg = f"First-token timeout after {ttfb_limit}s (0 tokens)"
+            _log_usage(provider=provider_short, model=returned_model, ok=False, latency_ms=latency_ms, error=err_msg)
+            return f"ERROR [{provider_label}]: Model `{model}` produced no first token within {ttfb_limit}s (TTFB circuit break)."
         if reasoning:
             err_msg = f"Timed out after {total_timeout}s during reasoning ({len(reasoning)} chars, 0 content)"
             _log_usage(provider=provider_short, model=returned_model, ok=False, latency_ms=latency_ms, error=err_msg)
@@ -851,7 +1080,6 @@ async def _call_openai_compat(
     ct_tok = int(usage.get("completion_tokens") or 0)
     tt = int(usage.get("total_tokens") or (pt + ct_tok))
     if tt == 0 and (content or reasoning):
-        # Approximate tokens for local dashboard when an SSE gateway omits usage chunk
         ct_tok = max(1, (len(content) + len(reasoning)) // 2)
         tt = ct_tok
 
@@ -887,33 +1115,259 @@ async def _call_openai_compat(
     return "\n\n".join(parts) if parts else f"ERROR [{provider_label}]: Empty message returned."
 
 
+async def _call_anthropic_messages(
+    *,
+    base_url: str,
+    api_key: str,
+    model: str,
+    prompt: str,
+    system_prompt: str = "",
+    file_paths: list[str] | None = None,
+    include_reasoning: bool = False,
+    temperature: float | None = None,
+    max_tokens: int = 4096,
+    timeout_sec: int = 120,
+    first_token_timeout_sec: int = 0,
+) -> str:
+    """Call Anthropic Messages API (`/v1/messages`) with SSE streaming, thinking support, and partial-content preservation."""
+    cleaned = base_url.strip().rstrip("/")
+    if cleaned.endswith("/messages"):
+        endpoint = cleaned
+    elif cleaned.endswith("/v1"):
+        endpoint = f"{cleaned}/messages"
+    else:
+        endpoint = f"{cleaned}/v1/messages"
+
+    headers: dict[str, str] = {
+        "Content-Type": "application/json",
+        "x-api-key": api_key,
+        "anthropic-version": "2023-06-01",
+    }
+    payload: dict[str, Any] = {
+        "model": model.strip(),
+        "max_tokens": max(256, min(int(max_tokens or 4096), 16384)),
+        "messages": [{"role": "user", "content": _attach_files(prompt, file_paths)}],
+        "stream": True,
+    }
+    if system_prompt.strip():
+        payload["system"] = system_prompt.strip()
+    if temperature is not None:
+        payload["temperature"] = temperature
+
+    total_timeout = max(15, min(int(timeout_sec), 300))
+    ttfb_limit = max(8, min(int(first_token_timeout_sec), total_timeout)) if first_token_timeout_sec > 0 else 0
+    provider_label = f"anthropic:{model}"
+    t0 = time.perf_counter()
+    deadline = time.monotonic() + total_timeout
+    content_parts: list[str] = []
+    thinking_parts: list[str] = []
+    pt = 0
+    ct_tok = 0
+    returned_model = model
+    timed_out_partial = False
+    ttfb_timed_out = False
+
+    client_timeout = httpx.Timeout(
+        connect=12.0,
+        read=min(65.0, float(ttfb_limit or total_timeout)),
+        write=30.0,
+        pool=12.0,
+    )
+    try:
+        async with httpx.AsyncClient(
+            timeout=client_timeout,
+            trust_env=not _is_loopback_url(endpoint),
+        ) as client:
+            for attempt in range(2):
+                async with client.stream("POST", endpoint, headers=headers, json=payload) as resp:
+                    if resp.status_code >= 400:
+                        raw_err = await resp.aread()
+                        body_preview = raw_err.decode("utf-8", errors="replace")[:1200].strip()
+                        if resp.status_code in (429, 502, 503, 529) and attempt == 0 and (deadline - time.monotonic()) > 12:
+                            await asyncio.sleep(1.5)
+                            continue
+                        latency_ms = int((time.perf_counter() - t0) * 1000)
+                        _log_usage(
+                            provider="anthropic",
+                            model=model,
+                            ok=False,
+                            latency_ms=latency_ms,
+                            error=f"HTTP {resp.status_code}: {body_preview}",
+                        )
+                        return f"ERROR [{provider_label}] HTTP {resp.status_code} ({model}):\n{body_preview}"
+
+                    ctype = (resp.headers.get("content-type") or "").lower()
+                    if "application/json" in ctype and "event-stream" not in ctype:
+                        raw_body = await resp.aread()
+                        data = json.loads(raw_body.decode("utf-8", errors="replace"))
+                        returned_model = str(data.get("model") or model)
+                        for blk in data.get("content") or []:
+                            if not isinstance(blk, dict):
+                                continue
+                            if blk.get("type") == "text" and blk.get("text"):
+                                content_parts.append(str(blk["text"]))
+                            elif blk.get("type") == "thinking" and blk.get("thinking"):
+                                thinking_parts.append(str(blk["thinking"]))
+                        u = data.get("usage") or {}
+                        pt = int(u.get("input_tokens") or 0)
+                        ct_tok = int(u.get("output_tokens") or 0)
+                    else:
+                        line_iter = resp.aiter_lines()
+                        first_token_deadline = (time.monotonic() + ttfb_limit) if ttfb_limit else deadline
+                        got_first_token = False
+                        while True:
+                            now_m = time.monotonic()
+                            rem = deadline - now_m
+                            if rem <= 0:
+                                timed_out_partial = True
+                                break
+                            wait_cap = rem if got_first_token else min(rem, first_token_deadline - now_m)
+                            if wait_cap <= 0:
+                                ttfb_timed_out = True
+                                timed_out_partial = True
+                                break
+                            try:
+                                line = await asyncio.wait_for(line_iter.__anext__(), timeout=wait_cap)
+                            except StopAsyncIteration:
+                                break
+                            except (asyncio.TimeoutError, httpx.ReadTimeout):
+                                if not got_first_token and ttfb_limit:
+                                    ttfb_timed_out = True
+                                timed_out_partial = True
+                                break
+                            if not line or not line.startswith("data:"):
+                                continue
+                            data_str = line[5:].strip()
+                            if not data_str or data_str == "[DONE]":
+                                continue
+                            try:
+                                ev = json.loads(data_str)
+                            except ValueError:
+                                continue
+                            if not isinstance(ev, dict):
+                                continue
+                            ev_type = ev.get("type")
+                            if ev_type == "message_start":
+                                msg_obj = ev.get("message") or {}
+                                if msg_obj.get("model"):
+                                    returned_model = str(msg_obj["model"])
+                                u = msg_obj.get("usage") or {}
+                                pt = int(u.get("input_tokens") or pt)
+                            elif ev_type == "content_block_delta":
+                                delta = ev.get("delta") or {}
+                                d_type = delta.get("type")
+                                if d_type == "text_delta" and delta.get("text"):
+                                    got_first_token = True
+                                    content_parts.append(str(delta["text"]))
+                                elif d_type == "thinking_delta" and delta.get("thinking"):
+                                    got_first_token = True
+                                    thinking_parts.append(str(delta["thinking"]))
+                            elif ev_type == "message_delta":
+                                u = ev.get("usage") or {}
+                                ct_tok = int(u.get("output_tokens") or ct_tok)
+                            elif ev_type == "message_stop":
+                                break
+                break
+    except httpx.ConnectError:
+        _log_usage(provider="anthropic", model=model, ok=False, latency_ms=int((time.perf_counter() - t0) * 1000), error="Connection refused")
+        return f"ERROR [{provider_label}]: Connection refused or unreachable at {endpoint}."
+    except httpx.TimeoutException:
+        if not content_parts and not thinking_parts and ttfb_limit:
+            ttfb_timed_out = True
+        timed_out_partial = True
+    except httpx.HTTPError as exc:
+        if not content_parts:
+            _log_usage(provider="anthropic", model=model, ok=False, latency_ms=int((time.perf_counter() - t0) * 1000), error=str(exc))
+            return f"ERROR [{provider_label}]: HTTP error: {type(exc).__name__}: {exc}"
+        timed_out_partial = True
+
+    latency_ms = int((time.perf_counter() - t0) * 1000)
+    content = "".join(content_parts).strip()
+    thinking = "".join(thinking_parts).strip()
+
+    if timed_out_partial and not content:
+        if ttfb_timed_out and not thinking:
+            err_msg = f"First-token timeout after {ttfb_limit}s (0 tokens)"
+            _log_usage(provider="anthropic", model=returned_model, ok=False, latency_ms=latency_ms, error=err_msg)
+            return f"ERROR [{provider_label}]: Model `{model}` produced no first token within {ttfb_limit}s (TTFB circuit break)."
+        err_msg = f"Timed out after {total_timeout}s (0 content)"
+        _log_usage(provider="anthropic", model=returned_model, ok=False, latency_ms=latency_ms, error=err_msg)
+        return f"ERROR [{provider_label}]: Request to model `{model}` timed out after {total_timeout}s."
+
+    tt = pt + ct_tok
+    if tt == 0 and (content or thinking):
+        ct_tok = max(1, (len(content) + len(thinking)) // 2)
+        tt = ct_tok
+
+    _log_usage(
+        provider="anthropic",
+        model=returned_model,
+        ok=True,
+        latency_ms=latency_ms,
+        prompt_tokens=pt,
+        completion_tokens=ct_tok,
+        total_tokens=tt,
+        error=f"partial@{total_timeout}s" if timed_out_partial else "",
+    )
+
+    parts: list[str] = []
+    if include_reasoning and thinking:
+        parts.append(f"<reasoning>\n{thinking}\n</reasoning>")
+    if content:
+        parts.append(content)
+    elif thinking:
+        parts.append(f"(No final content; thinking returned)\n{thinking}")
+    if timed_out_partial:
+        parts.append(f"> [已达 {total_timeout}s 时限，已保留流式收到的正文（{len(content)} 字），未丢弃]")
+    parts.append(
+        f"\n---\n[{provider_label} | model={returned_model} | tokens: prompt={pt}, completion={ct_tok}, total={tt} | {latency_ms/1000:.1f}s]"
+    )
+    return "\n\n".join(parts)
+
+
 @mcp.tool()
 async def check_backends() -> str:
-    """Check health and configuration status of Codex CLI, DeepSeek Official API, and our-free-model local forward. Never exposes API keys."""
-    lines: list[str] = [f"Config file: {ENV_FILE} (exists={ENV_FILE.is_file()})", ""]
+    """Check health and configuration status of all configured backends (DeepSeek, Anthropic, DashScope/ModelScope, wb2api, our-free-model, opt-in Codex). Never exposes API keys."""
+    _, teams_note = _load_teams()
+    lines: list[str] = [
+        f"Config file: {ENV_FILE} (exists={ENV_FILE.is_file()})",
+        f"Teams file : {TEAMS_FILE} (exists={TEAMS_FILE.is_file()}{f', {teams_note}' if teams_note else ''})",
+        "",
+    ]
 
-    codex_cmd = _resolve_codex_cmd()
-    if not codex_cmd:
-        lines.append("1. ChatGPT / Codex CLI: NOT_INSTALLED")
+    if not _codex_enabled():
+        lines.append(
+            "1. ChatGPT / Codex CLI: DISABLED_BY_DEFAULT (not recommended to bridge personal GPT into Antigravity; set ENABLE_CODEX=1 to probe)"
+        )
     else:
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *codex_cmd,
-                "login",
-                "status",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=10)
-            status_txt = (out_b.decode("utf-8", errors="replace") + " " + err_b.decode("utf-8", errors="replace")).strip()
-            lines.append(f"1. ChatGPT / Codex CLI: READY ({status_txt})")
-        except Exception as exc:
-            lines.append(f"1. ChatGPT / Codex CLI: INSTALLED (status check error: {exc})")
+        codex_cmd = _resolve_codex_cmd()
+        if not codex_cmd:
+            lines.append("1. ChatGPT / Codex CLI: NOT_INSTALLED")
+        else:
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *codex_cmd,
+                    "login",
+                    "status",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=10)
+                status_txt = (out_b.decode("utf-8", errors="replace") + " " + err_b.decode("utf-8", errors="replace")).strip()
+                lines.append(f"1. ChatGPT / Codex CLI: READY ({status_txt})")
+            except Exception as exc:
+                lines.append(f"1. ChatGPT / Codex CLI: INSTALLED (status check error: {exc})")
 
     ds_key = _get_cfg("DEEPSEEK_API_KEY")
     ds_url = _get_cfg("DEEPSEEK_BASE_URL", DEFAULT_DEEPSEEK_BASE_URL)
     lines.append(
         f"2. DeepSeek Official API: {'CONFIGURED' if ds_key else 'NOT_CONFIGURED (set DEEPSEEK_API_KEY)'} | base_url={ds_url}"
+    )
+
+    ant_key = _get_cfg("ANTHROPIC_API_KEY")
+    ant_url = _get_cfg("ANTHROPIC_BASE_URL", DEFAULT_ANTHROPIC_BASE_URL)
+    lines.append(
+        f"3. Anthropic Messages API (Claude): {'CONFIGURED' if ant_key else 'NOT_CONFIGURED (set ANTHROPIC_API_KEY)'} | base_url={ant_url}"
     )
 
     ofm_url = _get_cfg("OURFREEMODEL_BASE_URL", DEFAULT_OURFREEMODEL_BASE_URL)
@@ -930,21 +1384,21 @@ async def check_backends() -> str:
             body = r.json()
             count = len(body.get("data", [])) if isinstance(body, dict) else 0
             lines.append(
-                f"3. our-free-model Local Forward: LISTENING ({count} models) | base_url={ofm_url} | key_set={bool(ofm_key)}"
+                f"4. our-free-model Local Forward: LISTENING ({count} models) | base_url={ofm_url} | key_set={bool(ofm_key)}"
             )
         elif r.status_code in (401, 403):
             lines.append(
-                f"3. our-free-model Local Forward: LISTENING but HTTP {r.status_code} (check OURFREEMODEL_API_KEY) | base_url={ofm_url}"
+                f"4. our-free-model Local Forward: LISTENING but HTTP {r.status_code} (check OURFREEMODEL_API_KEY) | base_url={ofm_url}"
             )
         else:
-            lines.append(f"3. our-free-model Local Forward: HTTP {r.status_code} | base_url={ofm_url}")
+            lines.append(f"4. our-free-model Local Forward: HTTP {r.status_code} | base_url={ofm_url}")
     except httpx.ConnectError:
         lines.append(
-            f"3. our-free-model Local Forward: NOT_LISTENING at {ofm_url} "
-            "(enable '本地转发（OpenAI 兼容）' in DeepSeek Harness -> our-free-model settings)"
+            f"4. our-free-model Local Forward: NOT_LISTENING at {ofm_url} "
+            "(optional; enable local gateway in Ebony-Vinyl/dsh-our-free-model)"
         )
     except Exception as exc:
-        lines.append(f"3. our-free-model Local Forward: ERROR ({type(exc).__name__}: {exc})")
+        lines.append(f"4. our-free-model Local Forward: ERROR ({type(exc).__name__}: {exc})")
 
     wb_url = _get_cfg("WB2API_BASE_URL", DEFAULT_WB2API_BASE_URL)
     wb_key = _get_cfg("WB2API_API_KEY")
@@ -961,23 +1415,23 @@ async def check_backends() -> str:
             hd = h.json()
             m_cnt = len(m.json().get("data", [])) if m.status_code == 200 else 0
             lines.append(
-                f"4. WorkBuddy2API (wb2api): LISTENING (healthy={hd.get('healthy')}/{hd.get('total')}, {m_cnt} models) | base_url={wb_url}"
+                f"5. WorkBuddy2API (wb2api): LISTENING (healthy={hd.get('healthy')}/{hd.get('total')}, {m_cnt} models) | base_url={wb_url}"
             )
         else:
-            lines.append(f"4. WorkBuddy2API (wb2api): HTTP {h.status_code} | base_url={wb_url}")
+            lines.append(f"5. WorkBuddy2API (wb2api): HTTP {h.status_code} | base_url={wb_url}")
     except httpx.ConnectError:
-        lines.append(f"4. WorkBuddy2API (wb2api): NOT_LISTENING at {wb_url} (start wb2api.exe)")
+        lines.append(f"5. WorkBuddy2API (wb2api): NOT_LISTENING at {wb_url} (optional; start wb2api)")
     except Exception as exc:
-        lines.append(f"4. WorkBuddy2API (wb2api): ERROR ({type(exc).__name__}: {exc})")
+        lines.append(f"5. WorkBuddy2API (wb2api): ERROR ({type(exc).__name__}: {exc})")
 
     configured_extras: list[str] = []
     for pid, meta in EXTRA_PROVIDERS.items():
         if _get_cfg(meta["env_key"]):
             configured_extras.append(f"{pid} ({meta['label']})")
     if configured_extras:
-        lines.append(f"5. Extra Official Providers: CONFIGURED -> {', '.join(configured_extras)}")
+        lines.append(f"6. Extra Official Providers: CONFIGURED -> {', '.join(configured_extras)}")
     else:
-        lines.append("5. Extra Official Providers: NONE_CONFIGURED (ModelScope / DashScope / Groq / etc. ready in bridge.env)")
+        lines.append("6. Extra Official Providers: NONE_CONFIGURED (ModelScope / DashScope / Groq / etc. ready in bridge.env)")
 
     return "\n".join(lines)
 
@@ -1012,13 +1466,14 @@ async def ask_deepseek(
     temperature: float | None = None,
     max_tokens: int | None = None,
     timeout_sec: int = 180,
+    first_token_timeout_sec: int = 0,
 ) -> str:
     """Call Official DeepSeek API (`deepseek-v4-pro`, `deepseek-flash`, or `deepseek-chat`)."""
     api_key = _get_cfg("DEEPSEEK_API_KEY")
     if not api_key:
         return (
             f"ERROR [deepseek]: DEEPSEEK_API_KEY is not configured. "
-            f"Set DEEPSEEK_API_KEY in Windows user environment variables or in {ENV_FILE}."
+            f"Set DEEPSEEK_API_KEY in user environment variables or in {ENV_FILE}."
         )
     base_url = _get_cfg("DEEPSEEK_BASE_URL", DEFAULT_DEEPSEEK_BASE_URL)
     return await _call_openai_compat(
@@ -1033,7 +1488,45 @@ async def ask_deepseek(
         temperature=temperature,
         max_tokens=max_tokens,
         timeout_sec=timeout_sec,
+        first_token_timeout_sec=first_token_timeout_sec,
         skip_temperature_for_reasoner=True,
+    )
+
+
+@mcp.tool()
+async def ask_anthropic(
+    prompt: str,
+    model: str = "",
+    system_prompt: str = "",
+    file_paths: list[str] | None = None,
+    include_reasoning: bool = False,
+    temperature: float | None = None,
+    max_tokens: int = 4096,
+    timeout_sec: int = 120,
+    first_token_timeout_sec: int = 0,
+) -> str:
+    """Call Anthropic Messages API (Claude models) or any standard Anthropic-compatible endpoint configured via ANTHROPIC_API_KEY / ANTHROPIC_BASE_URL."""
+    api_key = _get_cfg("ANTHROPIC_API_KEY")
+    if not api_key:
+        return (
+            f"ERROR [anthropic]: ANTHROPIC_API_KEY is not configured in {ENV_FILE}. "
+            "To collaborate with Antigravity's built-in Claude quota without an external Anthropic API key, "
+            "use Antigravity's native subagent or /swarm mode alongside `run_team`."
+        )
+    base_url = _get_cfg("ANTHROPIC_BASE_URL", DEFAULT_ANTHROPIC_BASE_URL)
+    chosen_model = model.strip() or _get_cfg("ANTHROPIC_DEFAULT_MODEL", DEFAULT_ANTHROPIC_MODEL)
+    return await _call_anthropic_messages(
+        base_url=base_url,
+        api_key=api_key,
+        model=chosen_model,
+        prompt=prompt,
+        system_prompt=system_prompt,
+        file_paths=file_paths,
+        include_reasoning=include_reasoning,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        timeout_sec=timeout_sec,
+        first_token_timeout_sec=first_token_timeout_sec,
     )
 
 
@@ -1099,6 +1592,7 @@ async def ask_ourfreemodel(
     temperature: float | None = None,
     max_tokens: int | None = None,
     timeout_sec: int = 180,
+    first_token_timeout_sec: int = 0,
 ) -> str:
     """Call any model exposed by DeepSeek Harness `our-free-model` local OpenAI forward."""
     base_url = _get_cfg("OURFREEMODEL_BASE_URL", DEFAULT_OURFREEMODEL_BASE_URL)
@@ -1115,6 +1609,7 @@ async def ask_ourfreemodel(
         temperature=temperature,
         max_tokens=max_tokens,
         timeout_sec=timeout_sec,
+        first_token_timeout_sec=first_token_timeout_sec,
     )
 
 
@@ -1178,6 +1673,7 @@ async def ask_wb2api(
     temperature: float | None = None,
     max_tokens: int | None = None,
     timeout_sec: int = 120,
+    first_token_timeout_sec: int = 0,
 ) -> str:
     """Call a model exposed by local WorkBuddy2API (`wb2api-panel`, e.g. `cn:deepseek-v4-pro`, `cn:glm-5.4`, `cn:minimax-m4`, `cn:kimi-k3.1-pro`, `cn:step-5`, `cn:hy4flash-free`).
 
@@ -1199,6 +1695,7 @@ async def ask_wb2api(
             temperature=temperature,
             max_tokens=max_tokens,
             timeout_sec=timeout_sec,
+            first_token_timeout_sec=first_token_timeout_sec,
         )
 
 
@@ -1257,6 +1754,7 @@ async def ask_provider(
     temperature: float | None = None,
     max_tokens: int | None = None,
     timeout_sec: int = 120,
+    first_token_timeout_sec: int = 0,
 ) -> str:
     """Call any configured official free-tier OpenAI-compatible provider (`modelscope`, `dashscope`, `zhipu`, `siliconflow`, `volcengine`, `groq`, `nvidia`, `openrouter`)."""
     pid = provider.strip().lower()
@@ -1279,6 +1777,7 @@ async def ask_provider(
         temperature=temperature,
         max_tokens=max_tokens,
         timeout_sec=timeout_sec,
+        first_token_timeout_sec=first_token_timeout_sec,
     )
 
 
@@ -1288,20 +1787,28 @@ async def multi_model_review(
     targets: list[str],
     workdir: str = "",
     file_paths: list[str] | None = None,
+    git_diff: bool = False,
     system_prompt: str = "",
     include_reasoning: bool = False,
     timeout_sec: int = 180,
 ) -> str:
-    """Send the same prompt/files in parallel to multiple models and return a side-by-side report.
+    """Send the same prompt/files (or git diff) in parallel to multiple models and return a side-by-side report.
 
     Supported target specs:
-    - "codex" | "codex:<model>" | "codex:<model>:<effort>" (e.g. "codex", "codex::high")
-    - "deepseek" (uses deepseek-v4-pro) | "deepseek:<model>" (e.g. "deepseek:deepseek-v4-pro")
-    - "ourfreemodel:<model>" (e.g. "ourfreemodel:cline/anthropic/claude-opus-5.5")
-    - "wb2api:<model>" (e.g. "wb2api:cn:deepseek-v4-pro", "wb2api:cn:minimax-m4")
+    - "anthropic" | "anthropic:<model>" | "claude:<model>" (e.g. "anthropic:claude-sonnet-4-6")
+    - "deepseek" (uses deepseek-v4-pro) | "deepseek:<model>"
+    - "ourfreemodel:<model>" (e.g. "ourfreemodel:qodercn/mmodel")
+    - "wb2api:<model>" (e.g. "wb2api:cn:deepseek-v4-pro")
+    - "<provider>:<model>" for modelscope, dashscope, zhipu, siliconflow, volcengine, groq, nvidia, openrouter
+    - "codex" | "codex:<model>" | "codex:<model>:<effort>" (opt-in only; not recommended for routine use)
     """
     if not targets:
-        return "ERROR: `targets` must be a non-empty list, e.g. ['codex', 'deepseek:deepseek-reasoner']."
+        return "ERROR: `targets` must be a non-empty list, e.g. ['deepseek:deepseek-v4-pro', 'dashscope:qwen4-max']."
+
+    effective_prompt = prompt
+    if git_diff:
+        diff_block = await _collect_git_diff(workdir)
+        effective_prompt = f"{diff_block}\n\n{prompt}"
 
     async def _dispatch(spec: str) -> tuple[str, str]:
         raw = spec.strip()
@@ -1311,7 +1818,7 @@ async def multi_model_review(
             c_model = parts[1].strip() if len(parts) >= 2 else ""
             c_effort = parts[2].strip() if len(parts) >= 3 and parts[2].strip() else "medium"
             res = await _run_codex_exec(
-                prompt=f"{system_prompt}\n\n{prompt}".strip() if system_prompt.strip() else prompt,
+                prompt=f"{system_prompt}\n\n{effective_prompt}".strip() if system_prompt.strip() else effective_prompt,
                 workdir=workdir,
                 model=c_model,
                 reasoning_effort=c_effort,
@@ -1320,10 +1827,22 @@ async def multi_model_review(
             )
             return raw, res
 
+        if lower in ("anthropic", "claude") or lower.startswith("anthropic:") or lower.startswith("claude:"):
+            a_model = raw.split(":", 1)[1].strip() if ":" in raw else ""
+            res = await ask_anthropic(
+                prompt=effective_prompt,
+                model=a_model,
+                system_prompt=system_prompt,
+                file_paths=file_paths,
+                include_reasoning=include_reasoning,
+                timeout_sec=timeout_sec,
+            )
+            return raw, res
+
         if lower == "deepseek" or lower.startswith("deepseek:"):
             d_model = raw.split(":", 1)[1].strip() if ":" in raw else "deepseek-v4-pro"
             res = await ask_deepseek(
-                prompt=prompt,
+                prompt=effective_prompt,
                 model=d_model or "deepseek-v4-pro",
                 system_prompt=system_prompt,
                 file_paths=file_paths,
@@ -1335,9 +1854,9 @@ async def multi_model_review(
         if lower.startswith("ourfreemodel:") or lower.startswith("ofm:"):
             o_model = raw.split(":", 1)[1].strip()
             if not o_model:
-                return raw, "ERROR: Specify model ID after 'ourfreemodel:', e.g. 'ourfreemodel:kimi-k3.1-pro'."
+                return raw, "ERROR: Specify model ID after 'ourfreemodel:', e.g. 'ourfreemodel:qodercn/mmodel'."
             res = await ask_ourfreemodel(
-                prompt=prompt,
+                prompt=effective_prompt,
                 model=o_model,
                 system_prompt=system_prompt,
                 file_paths=file_paths,
@@ -1351,7 +1870,7 @@ async def multi_model_review(
             if not w_model:
                 return raw, "ERROR: Specify model ID after 'wb2api:', e.g. 'wb2api:cn:deepseek-v4-pro'."
             res = await ask_wb2api(
-                prompt=prompt,
+                prompt=effective_prompt,
                 model=w_model,
                 system_prompt=system_prompt,
                 file_paths=file_paths,
@@ -1366,7 +1885,7 @@ async def multi_model_review(
             if pl in EXTRA_PROVIDERS and rest.strip():
                 res = await ask_provider(
                     provider=pl,
-                    prompt=prompt,
+                    prompt=effective_prompt,
                     model=rest.strip(),
                     system_prompt=system_prompt,
                     file_paths=file_paths,
@@ -1375,7 +1894,7 @@ async def multi_model_review(
                 )
                 return raw, res
 
-        return raw, f"ERROR: Unknown target '{raw}'. Use 'codex', 'deepseek[:model]', 'ourfreemodel:<model>', 'wb2api:<model>', or '<extra_provider>:<model>'."
+        return raw, f"ERROR: Unknown target '{raw}'. Use 'anthropic[:model]', 'deepseek[:model]', 'ourfreemodel:<model>', 'wb2api:<model>', '<extra_provider>:<model>', or 'codex'."
 
     results = await asyncio.gather(*(_dispatch(t) for t in targets), return_exceptions=True)
     sections: list[str] = []
@@ -1390,13 +1909,22 @@ async def multi_model_review(
 
 @mcp.tool()
 async def list_teams() -> str:
-    """List all curated multi-model expert team presets available for `run_team`."""
-    lines: list[str] = ["Available Multi-Model Expert Teams (`run_team`):\n"]
-    for tid, info in TEAMS.items():
+    """List all curated multi-model expert team presets (merged with optional external `teams.json`) available for `run_team`."""
+    teams_map, note = _load_teams()
+    lines: list[str] = ["Available Multi-Model Expert Teams (`run_team`):"]
+    if note:
+        lines.append(f"_Custom config: {note}_")
+    lines.append("")
+    for tid, info in teams_map.items():
         lines.append(f"### `{tid}` — {info['title']}")
         lines.append(f"{info['description']}")
         for m in info["members"]:
-            fb = f" (fallback: `{m['fallback']}`)" if m.get("fallback") else ""
+            fbs: list[str] = []
+            if isinstance(m.get("fallbacks"), list):
+                fbs.extend(str(x) for x in m["fallbacks"] if x)
+            if m.get("fallback"):
+                fbs.append(str(m["fallback"]))
+            fb = f" (fallback: {' -> '.join(f'`{x}`' for x in fbs)})" if fbs else ""
             lines.append(f"  - {m['role']} -> `{m['target']}`{fb}")
         lines.append("")
     return "\n".join(lines).strip()
@@ -1407,35 +1935,38 @@ async def run_team(
     prompt: str,
     team: str = "core",
     file_paths: list[str] | None = None,
+    git_diff: bool = False,
     extra_context: str = "",
+    output_format: str = "concise",
     include_codex: bool = False,
     workdir: str = "",
     include_reasoning: bool = False,
     reasoning_effort: str = "",
     timeout_sec: int = 120,
 ) -> str:
-    """Run a curated multi-model expert team in parallel with SSE streaming and budget-safe automatic fallback.
+    """Run a curated multi-model expert team in parallel with SSE streaming, TTFB circuit-breaking, and dynamic configured-backend failover.
 
     Args:
         prompt: The question, task, or review request for the team.
-        team: Preset team name: 'core' (3-model flagship, wb2api-first), 'paper' (5-expert academic review),
-              'code' (4-expert bug/architecture hunt), 'redteam' (6-family full red-team),
-              'fast' (quick 3-model), or 'credits' (4-model pure WorkBuddy credit burner).
-        file_paths: Optional local text file paths to attach read-only to all team members.
+        team: Preset team name (or custom team from `teams.json`): 'core', 'paper', 'code', 'redteam', 'fast', 'credits', 'daily_free'.
+        file_paths: Optional local text file paths (supports `path:start-end` line slices; sensitive files automatically blocked).
+        git_diff: If True, collect staged + unstaged `git diff` from `workdir` (read-only) and attach it for review.
         extra_context: Optional shared background instructions appended to each member's system prompt.
-        include_codex: If True, also add local ChatGPT Codex CLI (read-only sandbox) as an extra reviewer.
-        workdir: Optional workspace path passed to Codex when `include_codex=True`.
+        output_format: 'concise' (default <=1000 chars bullet points) or 'structured' (strict [Location | Severity P0/P1/P2 | Evidence | Fix] format).
+        include_codex: Opt-in only (not recommended for routine use); adds local read-only Codex CLI as an extra reviewer.
+        workdir: Optional workspace path passed to git_diff / Codex.
         include_reasoning: When True, include reasoning_content if returned by reasoning models.
-        reasoning_effort: Optional reasoning effort for wb2api/codex ('low', 'medium', 'high'). Defaults to 'low' for 'fast' team and 'medium' for others.
+        reasoning_effort: Optional reasoning effort for wb2api/codex ('low', 'medium', 'high'). Defaults to 'low' for 'fast' and 'medium' for others.
         timeout_sec: Total wall-clock budget per member in seconds (default 120, kept safely under Antigravity's 180s MCP limit).
     """
+    teams_map, _ = _load_teams()
     key = team.strip().lower()
-    if key not in TEAMS:
-        valid = ", ".join(f"'{k}'" for k in TEAMS)
+    if key not in teams_map:
+        valid = ", ".join(f"'{k}'" for k in teams_map)
         return f"ERROR: Unknown team '{team}'. Valid teams: {valid}. Call `list_teams` for details."
 
-    team_cfg = TEAMS[key]
-    members = list(team_cfg["members"])
+    team_cfg = teams_map[key]
+    members = [dict(m) for m in team_cfg["members"]]
     if include_codex:
         members.append(
             {
@@ -1448,17 +1979,33 @@ async def run_team(
             }
         )
 
+    effective_prompt = prompt
+    if git_diff:
+        diff_block = await _collect_git_diff(workdir)
+        effective_prompt = f"{diff_block}\n\n{prompt}"
+
     total_budget = max(20, min(int(timeout_sec), 165))
     eff = reasoning_effort.strip() or ("low" if key == "fast" else "medium")
+    fmt_mode = output_format.strip().lower()
+    if fmt_mode == "structured":
+        format_guide = (
+            "\n输出要求：严格按清单条目输出，每条必须包含 `[严重度 P0/P1/P2] | 定位(文件/章节/公式) | 证据/反例 | 最小修改建议`，"
+            "只报可验证硬伤，总字数控制在 1000 字以内。"
+        )
+    else:
+        format_guide = "\n输出要求：直奔核心问题，分点列出具体定位与修改建议，避免冗长铺垫，总字数控制在 1000 字以内。"
 
-    async def _invoke_spec(spec: str, sys_prompt: str, member_timeout: int) -> str:
+    # Pre-compute configured global auto-fallback routes so external users with partial keys still succeed.
+    auto_pool = [r for r in _AUTO_FALLBACK_ROUTES if _is_spec_configured(r)]
+
+    async def _invoke_spec(spec: str, sys_prompt: str, member_timeout: int, ttfb_timeout: int) -> str:
         lower = spec.lower()
         if lower == "codex" or lower.startswith("codex:"):
             parts = spec.split(":")
             c_model = parts[1].strip() if len(parts) >= 2 else ""
             c_effort = parts[2].strip() if len(parts) >= 3 and parts[2].strip() else eff
             return await _run_codex_exec(
-                prompt=f"{sys_prompt}\n\n{prompt}",
+                prompt=f"{sys_prompt}\n\n{effective_prompt}",
                 workdir=workdir,
                 model=c_model,
                 reasoning_effort=c_effort,
@@ -1466,38 +2013,53 @@ async def run_team(
                 timeout_sec=member_timeout,
             )
 
+        if lower in ("anthropic", "claude") or lower.startswith("anthropic:") or lower.startswith("claude:"):
+            a_model = spec.split(":", 1)[1].strip() if ":" in spec else ""
+            return await ask_anthropic(
+                prompt=effective_prompt,
+                model=a_model,
+                system_prompt=sys_prompt,
+                file_paths=file_paths,
+                include_reasoning=include_reasoning,
+                timeout_sec=member_timeout,
+                first_token_timeout_sec=ttfb_timeout,
+            )
+
         if lower == "deepseek" or lower.startswith("deepseek:"):
             d_model = spec.split(":", 1)[1].strip() if ":" in spec else "deepseek-v4-pro"
             return await ask_deepseek(
-                prompt=prompt,
+                prompt=effective_prompt,
                 model=d_model or "deepseek-v4-pro",
                 system_prompt=sys_prompt,
                 file_paths=file_paths,
                 include_reasoning=include_reasoning,
                 timeout_sec=member_timeout,
+                first_token_timeout_sec=ttfb_timeout,
             )
 
         if lower.startswith("ourfreemodel:") or lower.startswith("ofm:"):
             o_model = spec.split(":", 1)[1].strip()
             return await ask_ourfreemodel(
-                prompt=prompt,
+                prompt=effective_prompt,
                 model=o_model,
                 system_prompt=sys_prompt,
                 file_paths=file_paths,
                 include_reasoning=include_reasoning,
                 timeout_sec=member_timeout,
+                first_token_timeout_sec=ttfb_timeout,
             )
 
         if lower.startswith("wb2api:") or lower.startswith("wb:"):
             w_model = spec.split(":", 1)[1].strip()
             return await ask_wb2api(
-                prompt=prompt,
+                prompt=effective_prompt,
                 model=w_model,
                 system_prompt=sys_prompt,
                 file_paths=file_paths,
                 include_reasoning=include_reasoning,
                 reasoning_effort=eff,
                 timeout_sec=member_timeout,
+                first_token_timeout_sec=ttfb_timeout,
             )
 
         if ":" in spec:
@@ -1506,39 +2068,73 @@ async def run_team(
             if pl in EXTRA_PROVIDERS and rest.strip():
                 return await ask_provider(
                     provider=pl,
-                    prompt=prompt,
+                    prompt=effective_prompt,
                     model=rest.strip(),
                     system_prompt=sys_prompt,
                     file_paths=file_paths,
                     include_reasoning=include_reasoning,
                     timeout_sec=member_timeout,
+                    first_token_timeout_sec=ttfb_timeout,
                 )
 
         return f"ERROR: Unsupported target spec '{spec}'."
 
-    async def _run_member(member: dict[str, str]) -> tuple[str, str]:
-        role_label = member["role"]
-        spec = member["target"]
-        fallback = member.get("fallback", "").strip()
-        sys_prompt = (
-            member["system"]
-            + "\n输出要求：直奔核心问题，分点列出具体定位与修改建议，避免冗长铺垫，总字数控制在 1000 字以内。"
-        )
+    async def _run_member(member: dict[str, Any], member_idx: int) -> tuple[str, str]:
+        role_label = str(member["role"])
+        primary = str(member["target"]).strip()
+        raw_candidates: list[str] = [primary]
+        if isinstance(member.get("fallbacks"), list):
+            raw_candidates.extend(str(x).strip() for x in member["fallbacks"] if str(x).strip())
+        if member.get("fallback"):
+            raw_candidates.append(str(member["fallback"]).strip())
+
+        # Deduplicate while preserving order, filtering out clearly unconfigured providers
+        configured_chain: list[str] = []
+        seen: set[str] = set()
+        for c in raw_candidates:
+            if c and c not in seen and _is_spec_configured(c):
+                configured_chain.append(c)
+                seen.add(c)
+
+        # If user doesn't have the preset's local gateways/keys, dynamically add an available configured route
+        if not configured_chain and auto_pool:
+            pick = auto_pool[member_idx % len(auto_pool)]
+            configured_chain.append(pick)
+            seen.add(pick)
+        elif len(configured_chain) == 1 and auto_pool:
+            for alt in auto_pool:
+                if alt not in seen:
+                    configured_chain.append(alt)
+                    seen.add(alt)
+                    break
+
+        if not configured_chain:
+            configured_chain = [primary]
+
+        sys_prompt = str(member["system"]) + format_guide
         if extra_context.strip():
             sys_prompt = f"{sys_prompt}\n\n补充背景：\n{extra_context.strip()}"
 
         t_start = time.monotonic()
-        res = await _invoke_spec(spec, sys_prompt, total_budget)
-        if res.startswith("ERROR") and fallback:
+        errors: list[str] = []
+        for i, spec in enumerate(configured_chain[:3]):
             remaining = int(total_budget - (time.monotonic() - t_start))
-            if remaining >= 25:
-                fb_res = await _invoke_spec(fallback, sys_prompt, min(remaining, 90))
-                if not fb_res.startswith("ERROR"):
-                    return role_label, f"> [主路线 `{spec}` 暂不可用，已自动切换至 `{fallback}`]\n\n{fb_res}"
-                return role_label, f"{res}\n\n[Fallback `{fallback}` also failed]:\n{fb_res}"
-        return role_label, res
+            if i > 0 and remaining < 20:
+                break
+            has_next = i < (min(len(configured_chain), 3) - 1) and remaining >= 50
+            # Enable TTFB circuit-breaker when a backup route exists so a hung endpoint cannot burn the whole budget.
+            ttfb = 30 if has_next else 0
+            step_budget = min(remaining, 95) if i > 0 else remaining
+            res = await _invoke_spec(spec, sys_prompt, max(15, step_budget), ttfb)
+            if not res.startswith("ERROR"):
+                if spec != primary:
+                    return role_label, f"> [主路线 `{primary}` 不可用或未配置，已自动路由至 `{spec}`]\n\n{res}"
+                return role_label, res
+            errors.append(f"[{spec}] {res}")
 
-    results = await asyncio.gather(*(_run_member(m) for m in members), return_exceptions=True)
+        return role_label, "\n\n".join(errors) if errors else f"ERROR: All routes failed for `{role_label}`."
+
+    results = await asyncio.gather(*(_run_member(m, idx) for idx, m in enumerate(members)), return_exceptions=True)
     header = f"# Team Run: `{key}` — {team_cfg['title']} ({len(members)} members)\n"
     sections: list[str] = [header]
     for item in results:
@@ -1601,6 +2197,18 @@ async def _fetch_deepseek_quota() -> dict[str, Any]:
 
 
 async def _read_codex_quota() -> dict[str, Any]:
+    if not _codex_enabled():
+        return {
+            "enabled": False,
+            "installed": False,
+            "login_status": "默认已隐藏（不推荐直接接入 GPT；如需查看请设 ENABLE_CODEX=1）",
+            "plan_type": "",
+            "snapshot_at": "",
+            "primary": None,
+            "secondary": None,
+            "credits": None,
+            "rate_limit_reached_type": None,
+        }
     now = int(time.time())
     codex_cmd = _resolve_codex_cmd()
     login_status = "未安装"
@@ -1622,6 +2230,7 @@ async def _read_codex_quota() -> dict[str, Any]:
             login_status = f"检查异常: {exc}"
 
     result: dict[str, Any] = {
+        "enabled": True,
         "installed": installed,
         "login_status": login_status,
         "plan_type": "",
@@ -1841,7 +2450,9 @@ async def _fetch_ourfreemodel_quota() -> dict[str, Any]:
     provider_list = sorted(providers.values(), key=_prov_sort)
     today_models.sort(key=lambda x: (-x["total_tokens"], -x["requests"]))
 
+    configured = bool(api_key or listening or dsh_dir.is_dir())
     return {
+        "configured": configured,
         "listening": listening,
         "base_url": base_url,
         "key_set": bool(api_key),
@@ -1861,6 +2472,7 @@ def _read_bridge_usage() -> dict[str, Any]:
     total_calls = 0
     total_tokens = 0
     by_model: dict[str, dict[str, Any]] = {}
+    by_provider_today: dict[str, dict[str, int]] = {}
     recent: list[dict[str, Any]] = []
 
     if USAGE_LOG_FILE.is_file():
@@ -1875,13 +2487,18 @@ def _read_bridge_usage() -> dict[str, Any]:
                 total_calls += 1
                 tok = int(rec.get("total_tokens") or 0)
                 total_tokens += tok
+                prov = str(rec.get("provider") or "")
                 if rec.get("day") == today:
                     today_calls += 1
                     today_tokens += tok
-                m_key = f"{rec.get('provider', '?')}:{rec.get('model', '?')}"
+                    if prov:
+                        pt = by_provider_today.setdefault(prov, {"calls": 0, "tokens": 0})
+                        pt["calls"] += 1
+                        pt["tokens"] += tok
+                m_key = f"{prov or '?'}:{rec.get('model', '?')}"
                 agg = by_model.setdefault(
                     m_key,
-                    {"key": m_key, "provider": rec.get("provider", ""), "model": rec.get("model", ""), "calls": 0, "ok": 0, "tokens": 0},
+                    {"key": m_key, "provider": prov, "model": rec.get("model", ""), "calls": 0, "ok": 0, "tokens": 0},
                 )
                 agg["calls"] += 1
                 if rec.get("ok"):
@@ -1898,6 +2515,7 @@ def _read_bridge_usage() -> dict[str, Any]:
         "total_calls": total_calls,
         "total_tokens": total_tokens,
         "by_model": models_sorted[:15],
+        "by_provider_today": by_provider_today,
         "recent": list(reversed(recent[-12:])),
     }
 
@@ -1991,7 +2609,9 @@ async def _fetch_wb2api_quota() -> dict[str, Any]:
             pass
 
     expiry_buckets.sort(key=lambda x: x["date"])
+    configured = bool(api_key or wb_dir_raw or listening)
     return {
+        "configured": configured,
         "listening": listening,
         "base_url": base_url,
         "panel_url": f"{origin}/panel/",
@@ -2012,27 +2632,64 @@ async def _fetch_wb2api_quota() -> dict[str, Any]:
     }
 
 
+async def _fetch_anthropic_quota(bridge: dict[str, Any]) -> dict[str, Any]:
+    api_key = _get_cfg("ANTHROPIC_API_KEY")
+    base_url = _get_cfg("ANTHROPIC_BASE_URL", DEFAULT_ANTHROPIC_BASE_URL)
+    default_model = _get_cfg("ANTHROPIC_DEFAULT_MODEL", DEFAULT_ANTHROPIC_MODEL)
+    today_st = (bridge.get("by_provider_today") or {}).get("anthropic", {"calls": 0, "tokens": 0})
+    if not api_key:
+        return {
+            "configured": False,
+            "status": "unconfigured",
+            "base_url": base_url,
+            "default_model": default_model,
+            "model_count": 0,
+            "detail": "",
+            "today_calls": today_st["calls"],
+            "today_tokens": today_st["tokens"],
+        }
+    cleaned = base_url.strip().rstrip("/")
+    models_url = f"{cleaned}/models" if cleaned.endswith("/v1") else f"{cleaned}/v1/models"
+    status = "configured"
+    model_count = 0
+    detail = ""
+    try:
+        async with httpx.AsyncClient(timeout=5, trust_env=not _is_loopback_url(models_url)) as client:
+            r = await client.get(
+                models_url,
+                headers={"x-api-key": api_key, "anthropic-version": "2023-06-01"},
+            )
+        if r.status_code == 200:
+            status = "ok"
+            try:
+                body = r.json()
+                items = body.get("data", []) if isinstance(body, dict) else []
+                model_count = len(items)
+            except ValueError:
+                pass
+        elif r.status_code in (401, 403):
+            status = "auth_error"
+            detail = f"HTTP {r.status_code} (检查 ANTHROPIC_API_KEY)"
+        else:
+            status = "configured"
+            detail = f"/v1/models HTTP {r.status_code}"
+    except Exception as exc:
+        status = "error"
+        detail = f"{type(exc).__name__}"
+    return {
+        "configured": True,
+        "status": status,
+        "base_url": base_url,
+        "default_model": default_model,
+        "model_count": model_count,
+        "detail": detail,
+        "today_calls": today_st["calls"],
+        "today_tokens": today_st["tokens"],
+    }
+
+
 async def _fetch_extra_providers_quota(bridge: dict[str, Any]) -> list[dict[str, Any]]:
-    today = datetime.now().strftime("%Y-%m-%d")
-    per_prov_today: dict[str, dict[str, int]] = {}
-    if USAGE_LOG_FILE.is_file():
-        try:
-            for line in USAGE_LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines():
-                if not line.strip():
-                    continue
-                try:
-                    rec = json.loads(line)
-                except ValueError:
-                    continue
-                if rec.get("day") != today:
-                    continue
-                p = str(rec.get("provider") or "")
-                if p in EXTRA_PROVIDERS:
-                    st = per_prov_today.setdefault(p, {"calls": 0, "tokens": 0})
-                    st["calls"] += 1
-                    st["tokens"] += int(rec.get("total_tokens") or 0)
-        except OSError:
-            pass
+    per_prov_today: dict[str, dict[str, int]] = bridge.get("by_provider_today") or {}
 
     async def _probe_one(pid: str, meta: dict[str, str]) -> dict[str, Any] | None:
         key = _get_cfg(meta["env_key"])
@@ -2084,8 +2741,10 @@ async def _fetch_extra_providers_quota(bridge: dict[str, Any]) -> list[dict[str,
 
 async def _collect_quota_snapshot() -> dict[str, Any]:
     bridge = _read_bridge_usage()
-    ds, cx, ofm, wb, extras = await asyncio.gather(
+    teams_map, teams_note = _load_teams()
+    ds, ant, cx, ofm, wb, extras = await asyncio.gather(
         _fetch_deepseek_quota(),
+        _fetch_anthropic_quota(bridge),
         _read_codex_quota(),
         _fetch_ourfreemodel_quota(),
         _fetch_wb2api_quota(),
@@ -2098,12 +2757,21 @@ async def _collect_quota_snapshot() -> dict[str, Any]:
             "description": info["description"],
             "members": [m["role"] for m in info["members"]],
         }
-        for tid, info in TEAMS.items()
+        for tid, info in teams_map.items()
     ]
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "local_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "config_info": {
+            "env_file": str(ENV_FILE),
+            "env_exists": ENV_FILE.is_file(),
+            "teams_file": str(TEAMS_FILE),
+            "teams_custom": TEAMS_FILE.is_file(),
+            "teams_note": teams_note,
+            "enable_codex": _codex_enabled(),
+        },
         "deepseek": ds,
+        "anthropic": ant,
         "codex": cx,
         "ourfreemodel": ofm,
         "wb2api": wb,
@@ -2116,35 +2784,44 @@ async def _collect_quota_snapshot() -> dict[str, Any]:
 def _format_quota_summary(snap: dict[str, Any]) -> str:
     lines: list[str] = [f"多模型额度快照 ({snap['local_time']}):"]
     ds = snap["deepseek"]
-    if ds["status"] == "ok" and ds["balances"]:
-        bal_str = ", ".join(
-            f"{b.get('total_balance')} {b.get('currency')} (充值 {b.get('topped_up_balance')}, 赠送 {b.get('granted_balance')})"
-            for b in ds["balances"]
+    if ds["configured"]:
+        if ds["status"] == "ok" and ds["balances"]:
+            bal_str = ", ".join(
+                f"{b.get('total_balance')} {b.get('currency')} (充值 {b.get('topped_up_balance')}, 赠送 {b.get('granted_balance')})"
+                for b in ds["balances"]
+            )
+            lines.append(f"- DeepSeek 官方余额: {bal_str} (可用={ds['is_available']})")
+        else:
+            lines.append(f"- DeepSeek 官方余额: {ds.get('error') or ds['status']}")
+
+    ant = snap.get("anthropic") or {}
+    if ant.get("configured"):
+        st = f"在线 ({ant.get('model_count', 0)} 模型)" if ant.get("status") == "ok" else (ant.get("detail") or ant.get("status"))
+        lines.append(
+            f"- Anthropic Messages API (Claude): {st} | 默认 {ant.get('default_model')} | 今日 {ant.get('today_calls', 0)} 次 / {ant.get('today_tokens', 0)} tok"
         )
-        lines.append(f"- DeepSeek 官方余额: {bal_str} (可用={ds['is_available']})")
-    else:
-        lines.append(f"- DeepSeek 官方余额: {ds.get('error') or ds['status']}")
 
     cx = snap["codex"]
-    p = cx.get("primary")
-    s = cx.get("secondary")
-    if p or s:
-        p_txt = (
-            f"5h窗口 剩 {p['remaining_percent']}% (已用 {p['used_percent']}%{'，已过重置点' if p['window_expired'] else ''})"
-            if p
-            else "5h窗口 N/A"
-        )
-        s_txt = (
-            f"7天窗口 剩 {s['remaining_percent']}% (已用 {s['used_percent']}%{'，已过重置点' if s['window_expired'] else ''})"
-            if s
-            else "7天窗口 N/A"
-        )
-        lines.append(f"- ChatGPT / Codex ({cx.get('plan_type') or 'unknown'}): {p_txt} | {s_txt} [快照于 {cx.get('snapshot_at')}]")
-    else:
-        lines.append(f"- ChatGPT / Codex: {cx.get('login_status')} (尚无本地限额快照)")
+    if cx.get("enabled"):
+        p = cx.get("primary")
+        s = cx.get("secondary")
+        if p or s:
+            p_txt = (
+                f"5h窗口 剩 {p['remaining_percent']}% (已用 {p['used_percent']}%{'，已过重置点' if p['window_expired'] else ''})"
+                if p
+                else "5h窗口 N/A"
+            )
+            s_txt = (
+                f"7天窗口 剩 {s['remaining_percent']}% (已用 {s['used_percent']}%{'，已过重置点' if s['window_expired'] else ''})"
+                if s
+                else "7天窗口 N/A"
+            )
+            lines.append(f"- ChatGPT / Codex ({cx.get('plan_type') or 'unknown'}): {p_txt} | {s_txt} [快照于 {cx.get('snapshot_at')}]")
+        else:
+            lines.append(f"- ChatGPT / Codex: {cx.get('login_status')} (尚无本地限额快照)")
 
     wb = snap.get("wb2api") or {}
-    if wb:
+    if wb.get("configured"):
         wb_st = f"在线 ({wb.get('model_count', 0)} 模型)" if wb.get("listening") else f"离线 ({wb.get('error', '')})"
         exp_note = ""
         if wb.get("earliest_remaining") and wb.get("earliest_expiry"):
@@ -2152,12 +2829,11 @@ def _format_quota_summary(snap: dict[str, Any]) -> str:
         lines.append(f"- WorkBuddy (wb2api): {wb_st} | 积分 {wb.get('credits', 0)}{exp_note}")
 
     ofm = snap["ourfreemodel"]
-    if ofm["listening"]:
-        cline = next((x for x in ofm["providers"] if x["provider"] == "cline"), None)
-        cline_txt = f"，cline 今日 {cline['today_requests']} 次 / {cline['today_tokens']} tokens" if cline else ""
-        lines.append(f"- our-free-model 网关: 在线 ({ofm['model_count']} 模型 @ {ofm['base_url']}{cline_txt})")
-    else:
-        lines.append(f"- our-free-model 网关: 离线 ({ofm.get('error')})")
+    if ofm.get("configured"):
+        if ofm["listening"]:
+            lines.append(f"- our-free-model 网关: 在线 ({ofm['model_count']} 模型 @ {ofm['base_url']})")
+        else:
+            lines.append(f"- our-free-model 网关: 离线 ({ofm.get('error')})")
 
     for ex in snap.get("extra_providers") or []:
         st = f"在线 ({ex['model_count']} 模型)" if ex["status"] == "ok" else (ex["detail"] or ex["status"])

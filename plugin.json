@@ -1,8 +1,8 @@
 {
   "name": "agy-multi-model-collab",
   "displayName": "Multi-Model Collab & Quota Dashboard",
-  "version": "1.0.0",
-  "description": "Orchestrate role-specialized multi-model review teams (DeepSeek, Qwen, Kimi, GLM, MiniMax, ChatGPT Codex, ModelScope, DashScope, WorkBuddy, and OpenAI-compatible gateways) with SSE streaming, automatic failover, and a native interactive Antigravity Quota & Usage Dashboard.",
+  "version": "1.1.0",
+  "description": "Orchestrate role-specialized multi-model review teams (Anthropic Claude, DeepSeek, Qwen, Kimi, GLM, MiniMax, ModelScope, DashScope, WorkBuddy, our-free-model, and custom teams.json) with SSE streaming, TTFB circuit-breaking, git diff review, sensitive-file guard, and a native interactive Antigravity Quota & Usage Dashboard.",
   "author": {
     "name": "WANG123-A11Y",
     "url": "https://github.com/WANG123-A11Y"

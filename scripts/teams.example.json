@@ -1,0 +1,35 @@
+{
+  "claude_hybrid": {
+    "title": "Claude + 国产旗舰联合审查团（自定义示例）",
+    "description": "将 Anthropic Messages API (Claude) 与官方 DeepSeek / 百炼 / 魔搭编排在同一支团队中（复制到 ${PLUGIN_DATA}/teams.json 即可热生效）",
+    "members": [
+      {
+        "role": "深度架构与长文审稿官 (Claude)",
+        "target": "anthropic:claude-sonnet-4-6",
+        "fallbacks": [
+          "dashscope:qwen4-max",
+          "modelscope:Qwen/Qwen4-35B-A3B"
+        ],
+        "system": "你担任专家团的【深度架构与长文审稿官】，重点核查系统设计、论证逻辑与隐蔽缺陷，直接给出可验证的定位和修改建议。"
+      },
+      {
+        "role": "数学与代码推演官 (DeepSeek)",
+        "target": "deepseek:deepseek-v4-pro",
+        "fallbacks": [
+          "dashscope:deepseek-v4-pro",
+          "modelscope:deepseek-ai/DeepSeek-V4-Pro-0813"
+        ],
+        "system": "你担任专家团的【数学与代码推演官】，重点核查公式、算法正确性、数值稳定性和边界条件。"
+      },
+      {
+        "role": "严苛反例与盲区挑刺官 (GLM / Intern-S2)",
+        "target": "dashscope:glm-5.4",
+        "fallbacks": [
+          "modelscope:Shanghai_AI_Laboratory/Intern-S2-Preview",
+          "deepseek:deepseek-v4-pro"
+        ],
+        "system": "你担任专家团的【严苛反例与盲区挑刺官】，专门构造反例、找出过度宣称和遗漏风险。"
+      }
+    ]
+  }
+}

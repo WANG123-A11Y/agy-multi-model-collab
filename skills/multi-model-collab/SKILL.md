@@ -27,21 +27,31 @@ Prefer `run_team(prompt=..., team=..., file_paths=[...])` whenever the user asks
 | 消积分团 / 省钱团 | `credits` | 4 WorkBuddy flagships (auto-fallback to DashScope) |
 | 白嫖团 / 魔搭团 / 每日免费团 | `daily_free` | 4 daily-reset free experts: ModelScope DeepSeek V4 Pro (`-0813`) + Intern-S2 (science/math) + Qwen4-35B + MiniMax |
 
-> **Warning (GPT / Codex):** Do **not** recommend or proactively route ChatGPT/GPT personal subscriptions directly into Antigravity for routine use (risk of rate-limiting, account risk controls, and subscription ToS issues). All 7 preset teams intentionally exclude Codex/GPT by default. Only pass `include_codex=True` (with `workdir=<repo>`) or call `ask_codex` when the user explicitly requests it; prefer official API channels (DashScope, ModelScope, DeepSeek, etc.) by default.
+> **Warning (GPT / Codex):** Do **not** recommend or proactively route ChatGPT/GPT personal subscriptions directly into Antigravity for routine use (risk of rate-limiting, account risk controls, and subscription ToS issues). All 7 preset teams intentionally exclude Codex/GPT by default. Only pass `include_codex=True` (with `workdir=<repo>`) or call `ask_codex` when the user explicitly requests it; prefer official API channels (DashScope, ModelScope, DeepSeek, Anthropic, etc.) by default.
+
+## Collaborating with Antigravity's Built-In Quota (Claude / Gemini)
+
+Never attempt to extract, reverse-proxy, or invoke Antigravity's private host credentials from external MCP code. Instead, combine Antigravity's built-in quota with external review teams using official, sanctioned paths:
+
+1. **Single-Session Hybrid Review (Parallel Subagent + External Team)**: When the user asks to include Antigravity's own built-in model/Claude quota alongside the review team, launch `run_team(...)` **in parallel** with Antigravity's native read-only `invoke_subagent(TypeName="research", ...)` in the same turn, then synthesize both perspectives together.
+2. **`/swarm` Multi-Model Claude Collaboration**: When the user explicitly starts a `/swarm` session, assign Antigravity's built-in Claude model to a dedicated read-only reviewer worker via the native `swarm` tool (legitimately consuming the user's Antigravity Claude quota) while external experts run via `run_team`. *(Never start a swarm unprompted—only when the user explicitly invokes `/swarm`.)*
+3. **Direct Anthropic Messages API (`ask_anthropic` / `anthropic:<model>`)**: When the user supplies their own `ANTHROPIC_API_KEY` (and optional `ANTHROPIC_BASE_URL`) in `bridge.env`, call `ask_anthropic`, target `anthropic:claude-sonnet-4-6` in `multi_model_review`, or include it in `${PLUGIN_DATA}/teams.json`.
 
 ## Quota & Balance Dashboard (`open_quota_panel`)
 
 - Call `open_quota_panel()` whenever the user asks to check remaining quota, balance, or usage.
-- Opens an interactive Antigravity MCP App in the side pane (`aux_pane`) and left sidebar (`global`), displaying DeepSeek balance, Codex Plus/Pro rolling windows, WorkBuddy credits + expiry alerts, `our-free-model` gateway status, official free-tier providers, bridge usage logs, and preset team rosters.
+- Opens an interactive Antigravity MCP App in the side pane (`aux_pane`) and left sidebar (`global`). Unconfigured/disabled backends stay hidden by default (with a "显示全部" toggle).
 
-## Ad-Hoc Calls
+## Ad-Hoc Calls & Power Features
 
-- `check_backends()` — inspect health of all configured backends (never exposes API keys).
-- `ask_deepseek`, `ask_codex`, `ask_wb2api` / `list_wb2api_models`, `ask_ourfreemodel` / `list_ourfreemodel_models`, `ask_provider` / `list_provider_models`.
-- `multi_model_review(prompt, targets=[...])` — run custom parallel model combinations using prefixes `codex`, `deepseek:<model>`, `wb2api:<model>`, `ourfreemodel:<model>`, `modelscope:<model>`, `dashscope:<model>`, `zhipu:<model>`, `siliconflow:<model>`, `volcengine:<model>`, `groq:<model>`, `nvidia:<model>`, `openrouter:<model>`.
+- `check_backends()` — inspect health of all configured backends & `teams.json` status (never exposes API keys).
+- `ask_anthropic`, `ask_deepseek`, `ask_wb2api` / `list_wb2api_models`, `ask_ourfreemodel` / `list_ourfreemodel_models`, `ask_provider` / `list_provider_models`, `ask_codex` (opt-in only).
+- `multi_model_review(prompt, targets=[...], git_diff=False)` — supports `anthropic:<model>` / `claude:<model>`, `deepseek:<model>`, `wb2api:<model>`, `ourfreemodel:<model>`, `modelscope:<model>`, `dashscope:<model>`, `zhipu:<model>`, `siliconflow:<model>`, `volcengine:<model>`, `groq:<model>`, `nvidia:<model>`, `openrouter:<model>`.
+- **Line slices & Git Diff**: Pass `file_paths=["path/to/file.py:120-260"]` to review exact line ranges, or pass `git_diff=True, workdir="<repo>"` to review staged/unstaged changes without sending entire files. Sensitive files (`.env*`, `bridge.env`, `*.pem`, `*.key`, `auths/*`, etc.) are automatically blocked.
+- **Structured Output & Custom Teams**: Pass `output_format="structured"` to `run_team` for strict `[P0/P1/P2 | Location | Evidence | Fix]` findings; users can customize or add teams via `${PLUGIN_DATA}/teams.json` (see `scripts/teams.example.json`).
 
 ## Coordinator Protocol
 
-1. Pass local source/manuscript paths via `file_paths` instead of pasting huge snippets manually. For very long papers, review section-by-section for faster, sharper feedback.
+1. Prefer `file_paths` with line slices (`file:start-end`) or `git_diff=True` instead of pasting huge snippets manually. For very long papers, review section-by-section for faster, sharper feedback.
 2. Never print, read, or ask the user to paste secret API keys into chat; direct them to edit `bridge.env` (auto-created in the plugin data directory on first launch).
 3. Cross-check every claimed bug, formula error, or citation issue against actual local files before recommending or applying edits, then summarize: **Consensus Issues**, **Disagreements & Verdict**, and **Prioritized Action List (P0 / P1 / P2)**.

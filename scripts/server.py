@@ -31,7 +31,10 @@ from typing import Any
 from urllib.parse import urlparse
 
 import httpx
-from mcp.server.fastmcp import FastMCP
+try:
+    from mcp.server.fastmcp import FastMCP
+except ModuleNotFoundError:
+    from mcp.server.mcpserver import MCPServer as FastMCP  # type: ignore[no-redef]
 from mcp.types import CallToolResult, TextContent
 
 BASE_DIR = Path(__file__).resolve().parent

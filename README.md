@@ -57,7 +57,7 @@ git clone https://github.com/WANG123-A11Y/agy-multi-model-collab.git ~/.gemini/c
 ```
 
 > **跨平台推荐**：若系统里 Python 命令为 `python3`（macOS / Linux）或不想手动 `pip install`，可直接将 `mcp_config.json` 改为使用 `uv` 零依赖隔离启动：
-> `"command": "uv", "args": ["run", "--with", "mcp>=1.2.0", "--with", "httpx>=0.27.0", "${PLUGIN_ROOT}/scripts/server.py", "--data-dir", "${PLUGIN_DATA}"]`。
+> `"command": "uv", "args": ["run", "--with", "mcp>=1.2.0,<2", "--with", "httpx>=0.27.0", "${PLUGIN_ROOT}/scripts/server.py", "--data-dir", "${PLUGIN_DATA}"]`。
 
 ### 3. 填写本地密钥（`bridge.env`）与可选自定义团队（`teams.json`）
 

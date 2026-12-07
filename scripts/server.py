@@ -109,6 +109,20 @@ _SENSITIVE_NAME_RE = re.compile(
 )
 _SENSITIVE_DIR_PARTS = {".ssh", ".aws", ".gnupg", ".codex", "auths"}
 _LINE_SLICE_RE = re.compile(r"^(.*):(\d+)-(\d+)$")
+_QUOTA_ERR_RE = re.compile(
+    r"(?:HTTP\s*(?:402|429|529)\b|insufficient[\s_]+(?:balance|credits?|quota|funds)|"
+    r"quota[\s_]*(?:exceeded|exhausted|limit)|rate[\s_]*limit|too many requests|"
+    r"credit(?:s)?\s*(?:exhausted|insufficient|expired)|billing|余额不足|额度不足|配额|超限)",
+    re.IGNORECASE,
+)
+_CODE_EXTS = {
+    ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go", ".rs", ".c", ".cc", ".cpp",
+    ".h", ".hpp", ".java", ".kt", ".cs", ".rb", ".php", ".swift", ".m", ".sh", ".ps1",
+    ".sql", ".yaml", ".yml", ".json", ".toml", ".vue", ".svelte", ".html", ".css",
+}
+_PAPER_EXTS = {".tex", ".bib", ".md", ".rst", ".rmd", ".qmd"}
+_DS_BALANCE_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
+_DS_BALANCE_TTL_SEC = 600.0
 
 EXTRA_PROVIDERS: dict[str, dict[str, str]] = {
     "modelscope": {
@@ -189,6 +203,377 @@ def _is_truthy(val: str) -> bool:
 
 def _codex_enabled() -> bool:
     return _is_truthy(_get_cfg("ENABLE_CODEX", "0"))
+
+
+def _quota_alerts_enabled() -> bool:
+    return _is_truthy(_get_cfg("QUOTA_ALERT_ENABLED", "1"))
+
+
+def _get_float_cfg(key: str, default: float) -> float:
+    raw = _get_cfg(key, "")
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def _is_quota_error_text(text: str) -> bool:
+    return bool(text and _QUOTA_ERR_RE.search(text))
+
+
+def _select_auto_team(
+    prompt: str,
+    file_paths: list[str] | None,
+    git_diff: bool,
+    teams_map: dict[str, dict[str, Any]],
+) -> tuple[str, str]:
+    """Automatically choose the best preset team for the current task (Lead-Coordinator auto routing)."""
+    p = (prompt or "").lower()
+    exts: set[str] = set()
+    for spec in file_paths or []:
+        fp, _, _ = _parse_file_spec(spec)
+        if fp.suffix:
+            exts.add(fp.suffix.lower())
+
+    if any(k in p for k in ("红队", "压测", "终审", "全面审查", "redteam", "red-team", "stress test")):
+        return ("redteam" if "redteam" in teams_map else "core"), "检测到终审/压测需求"
+    if any(k in p for k in ("白嫖", "魔搭", "每日免费", "省额度", "零成本", "daily_free")):
+        return ("daily_free" if "daily_free" in teams_map else "core"), "检测到零成本/每日免费需求"
+    if any(k in p for k in ("消积分", "省钱", "临期积分", "credits")):
+        return ("credits" if "credits" in teams_map else "core"), "检测到优先消耗临期积分需求"
+    if any(k in p for k in ("快速", "快审", "极速", "第二意见", "简单看下", "quick", "fast check")):
+        return ("fast" if "fast" in teams_map else "core"), "检测到快速第二意见需求"
+    if git_diff or (exts & _CODE_EXTS) or any(
+        k in p for k in ("代码", "bug", "重构", "函数", "接口", "报错", "异常", "性能", "安全审计", "code review", "refactor")
+    ):
+        return ("code" if "code" in teams_map else "core"), "检测到代码/Git改动审查场景"
+    if (exts & _PAPER_EXTS) or any(
+        k in p for k in ("论文", "审稿", "数模", "建模", "公式", "摘要", "引言", "实验", "润色", "paper", "manuscript", "latex")
+    ):
+        return ("paper" if "paper" in teams_map else "core"), "检测到论文/数模审稿场景"
+    return "core", "默认综合任务"
+
+
+def _build_snapshot_alerts(snap: dict[str, Any]) -> list[dict[str, str]]:
+    """Build actionable low-quota, expiry, auth, and rate-limit alerts from a full quota snapshot."""
+    if not _quota_alerts_enabled():
+        return []
+    alerts: list[dict[str, str]] = []
+
+    # 1. DeepSeek balance threshold
+    ds = snap.get("deepseek") or {}
+    if ds.get("configured"):
+        low_ds = _get_float_cfg("DEEPSEEK_LOW_BALANCE_WARN", 5.0)
+        if ds.get("status") == "ok":
+            if not ds.get("is_available", True):
+                alerts.append(
+                    {
+                        "level": "danger",
+                        "source": "DeepSeek 官方 API",
+                        "message": "余额已耗尽或账户不可用（is_available=false）",
+                        "suggestion": "请充值或改用 daily_free（魔搭每日免费团）/ 阿里云百炼。",
+                    }
+                )
+            else:
+                for b in ds.get("balances") or []:
+                    try:
+                        val = float(b.get("total_balance") or 0)
+                    except ValueError:
+                        continue
+                    cur = str(b.get("currency") or "CNY")
+                    thresh = low_ds if cur == "CNY" else max(0.5, low_ds / 7.0)
+                    if val <= thresh:
+                        alerts.append(
+                            {
+                                "level": "danger" if val <= 1.0 else "warn",
+                                "source": "DeepSeek 官方 API",
+                                "message": f"余额偏低：仅剩 {val:.2f} {cur}（预警阈值 ≤ {thresh:.1f} {cur}）",
+                                "suggestion": "建议优先走 daily_free / dashscope 免费池，或及时充值。",
+                            }
+                        )
+        elif ds.get("error"):
+            alerts.append(
+                {
+                    "level": "warn",
+                    "source": "DeepSeek 官方 API",
+                    "message": f"余额查询异常：{ds['error'][:100]}",
+                    "suggestion": "请检查 DEEPSEEK_API_KEY 或网络连通性。",
+                }
+            )
+
+    # 2. Anthropic auth / error check
+    ant = snap.get("anthropic") or {}
+    if ant.get("configured") and ant.get("status") in ("auth_error", "error"):
+        alerts.append(
+            {
+                "level": "danger" if ant.get("status") == "auth_error" else "warn",
+                "source": "Anthropic Messages API",
+                "message": f"连接异常：{ant.get('detail') or ant.get('status')}",
+                "suggestion": "请核对 ANTHROPIC_API_KEY / ANTHROPIC_BASE_URL。",
+            }
+        )
+
+    # 3. WorkBuddy credits & expiry alerts
+    wb = snap.get("wb2api") or {}
+    if wb.get("configured"):
+        low_wb = _get_float_cfg("WB2API_LOW_CREDITS_WARN", 300.0)
+        exp_hours = _get_float_cfg("WB2API_EXPIRY_WARN_HOURS", 72.0)
+        if not wb.get("listening"):
+            alerts.append(
+                {
+                    "level": "warn",
+                    "source": "WorkBuddy (wb2api)",
+                    "message": "本地网关未运行",
+                    "suggestion": "启动 wb2api 或改用 daily_free / dashscope 团队。",
+                }
+            )
+        else:
+            credits_val = int(wb.get("credits") or 0)
+            if wb.get("total_accounts", 0) > 0 and wb.get("healthy_accounts", 0) == 0:
+                alerts.append(
+                    {
+                        "level": "danger",
+                        "source": "WorkBuddy (wb2api)",
+                        "message": f"号池无健康账号（0/{wb.get('total_accounts')} 可用）",
+                        "suggestion": "请检查面板冷却状态或改用其他渠道。",
+                    }
+                )
+            if credits_val > 0 and credits_val <= low_wb:
+                alerts.append(
+                    {
+                        "level": "danger" if credits_val <= 50 else "warn",
+                        "source": "WorkBuddy (wb2api)",
+                        "message": f"剩余积分偏低：仅剩 {credits_val} 积分（预警阈值 ≤ {int(low_wb)}）",
+                        "suggestion": "建议切换 daily_free（魔搭每日免费）或签到补积分。",
+                    }
+                )
+            exp_sec = wb.get("earliest_expiry_in_sec")
+            exp_rem = int(wb.get("earliest_remaining") or 0)
+            if exp_sec is not None and 0 < exp_sec <= exp_hours * 3600 and exp_rem > 0:
+                hrs = max(1, int(exp_sec // 3600))
+                alerts.append(
+                    {
+                        "level": "warn",
+                        "source": "WorkBuddy (wb2api)",
+                        "message": f"{exp_rem} 积分将在约 {hrs} 小时后过期",
+                        "suggestion": "建议优先使用 team='credits' 消耗临期积分，避免浪费。",
+                    }
+                )
+
+    # 4. our-free-model active cooldown / expired channels
+    ofm = snap.get("ourfreemodel") or {}
+    if ofm.get("configured") and ofm.get("listening"):
+        cooled = [p["provider"] for p in ofm.get("providers") or [] if p.get("active_cooldowns")]
+        if cooled:
+            alerts.append(
+                {
+                    "level": "warn",
+                    "source": "our-free-model",
+                    "message": f"以下渠道存在限流冷却：{', '.join(cooled[:4])}",
+                    "suggestion": "run_team 会自动容灾切换至其他渠道。",
+                }
+            )
+
+    # 5. Extra official providers auth failures
+    for ex in snap.get("extra_providers") or []:
+        if ex.get("status") == "auth_error":
+            alerts.append(
+                {
+                    "level": "danger",
+                    "source": str(ex.get("label") or ex.get("id")),
+                    "message": f"鉴权失败：{ex.get('detail') or 'HTTP 401/403'}",
+                    "suggestion": f"请检查 bridge.env 中的 {ex.get('id')} API Key 或账号绑定状态。",
+                }
+            )
+
+    # 6. Opt-in Codex rolling windows low alert
+    cx = snap.get("codex") or {}
+    if cx.get("enabled"):
+        for w_name, w_key in (("5h 滚动窗口", "primary"), ("7 天周窗口", "secondary")):
+            win = cx.get(w_key)
+            if isinstance(win, dict) and not win.get("window_expired") and float(win.get("remaining_percent") or 100) <= 15.0:
+                alerts.append(
+                    {
+                        "level": "danger" if float(win.get("remaining_percent") or 0) <= 5.0 else "warn",
+                        "source": "ChatGPT / Codex",
+                        "message": f"{w_name}仅剩 {win.get('remaining_percent')}%",
+                        "suggestion": "不推荐日常直接桥接 GPT，请切换官方 API / 免费池。",
+                    }
+                )
+
+    # 7. Daily token consumption & recent 402/429 quota errors
+    bu = snap.get("bridge_usage") or {}
+    daily_tok_warn = _get_float_cfg("DAILY_TOKEN_WARN", 500000.0)
+    today_toks = int(bu.get("today_tokens") or 0)
+    if daily_tok_warn > 0 and today_toks >= daily_tok_warn:
+        alerts.append(
+            {
+                "level": "warn",
+                "source": "今日总用量",
+                "message": f"今日通过桥接已消耗 {today_toks:,} tokens（提醒阈值 {int(daily_tok_warn):,}）",
+                "suggestion": "长文审查建议用 path:start-end 行号切片或 git_diff=True 节省额度。",
+            }
+        )
+
+    recent_quota_errs = [
+        f"{r.get('provider')}:{r.get('model')}"
+        for r in (bu.get("recent") or [])[:6]
+        if not r.get("ok") and _is_quota_error_text(str(r.get("error") or ""))
+    ]
+    if recent_quota_errs:
+        dedup = list(dict.fromkeys(recent_quota_errs))[:3]
+        alerts.append(
+            {
+                "level": "danger",
+                "source": "近期调用限流/缺额",
+                "message": f"最近出现额度不足或限流报错：{', '.join(dedup)}",
+                "suggestion": "建议切换至 daily_free（魔搭每日重置）或打开「多模型额度」查看详情。",
+            }
+        )
+
+    return alerts
+
+
+async def _collect_fast_runtime_alerts(runtime_outputs: list[tuple[str, str]]) -> list[dict[str, str]]:
+    """Ultra-fast (<20ms local + 10-min cached DeepSeek balance) quota alert check appended after team/review runs."""
+    if not _quota_alerts_enabled():
+        return []
+    alerts: list[dict[str, str]] = []
+
+    # 1. Inspect this run's actual responses for live 402 / 429 / quota exhaustion
+    quota_hits: list[str] = []
+    for label, text in runtime_outputs:
+        if _is_quota_error_text(text) and ("ERROR" in text or "不可用" in text or "also failed" in text):
+            quota_hits.append(label)
+    if quota_hits:
+        alerts.append(
+            {
+                "level": "danger",
+                "source": "本次调用额度/限流",
+                "message": f"以下席位触发额度不足或限流：{', '.join(quota_hits[:4])}",
+                "suggestion": "建议改用 `team='daily_free'`（魔搭每日免费重置），或调用 `open_quota_panel` 查看各平台剩余额度。",
+            }
+        )
+
+    # 2. Cached DeepSeek balance check (zero network wait when cache is warm)
+    ds_key = _get_cfg("DEEPSEEK_API_KEY")
+    if ds_key:
+        now_m = time.monotonic()
+        ds_data = _DS_BALANCE_CACHE.get("data")
+        if ds_data is None or (now_m - float(_DS_BALANCE_CACHE.get("ts") or 0.0)) > _DS_BALANCE_TTL_SEC:
+            try:
+                ds_data = await asyncio.wait_for(_fetch_deepseek_quota(), timeout=3.0)
+                _DS_BALANCE_CACHE["ts"] = now_m
+                _DS_BALANCE_CACHE["data"] = ds_data
+            except Exception:
+                ds_data = None
+        if isinstance(ds_data, dict) and ds_data.get("status") == "ok":
+            low_ds = _get_float_cfg("DEEPSEEK_LOW_BALANCE_WARN", 5.0)
+            if not ds_data.get("is_available", True):
+                alerts.append(
+                    {
+                        "level": "danger",
+                        "source": "DeepSeek 官方余额",
+                        "message": "余额已用尽（is_available=false）",
+                        "suggestion": "请充值或切换免费池（daily_free / dashscope）。",
+                    }
+                )
+            else:
+                for b in ds_data.get("balances") or []:
+                    try:
+                        val = float(b.get("total_balance") or 0)
+                    except ValueError:
+                        continue
+                    cur = str(b.get("currency") or "CNY")
+                    thresh = low_ds if cur == "CNY" else max(0.5, low_ds / 7.0)
+                    if val <= thresh:
+                        alerts.append(
+                            {
+                                "level": "danger" if val <= 1.0 else "warn",
+                                "source": "DeepSeek 官方余额",
+                                "message": f"仅剩 {val:.2f} {cur}（≤ {thresh:.1f} {cur}）",
+                                "suggestion": "建议优先使用免费池或及时充值。",
+                            }
+                        )
+
+    # 3. Local-only WorkBuddy state.json check (<1ms)
+    wb_dir_raw = _get_cfg("WB2API_DIR", DEFAULT_WB2API_DIR)
+    if wb_dir_raw:
+        state_file = Path(wb_dir_raw).expanduser() / "data" / "state.json"
+        if state_file.is_file():
+            try:
+                st = json.loads(state_file.read_text(encoding="utf-8", errors="replace"))
+                accounts = st.get("accounts") or {}
+                total_credits = 0
+                earliest_sec: int | None = None
+                earliest_rem = 0
+                now_ts = int(time.time())
+                if isinstance(accounts, dict):
+                    for acc in accounts.values():
+                        if not isinstance(acc, dict) or acc.get("disabled"):
+                            continue
+                        total_credits += int(acc.get("credits") or 0)
+                        ee = str(acc.get("credits_earliest_expiry") or "")
+                        if ee:
+                            try:
+                                sec_left = int(datetime.fromisoformat(ee).timestamp() - now_ts)
+                                if earliest_sec is None or sec_left < earliest_sec:
+                                    earliest_sec = sec_left
+                                    earliest_rem = int(acc.get("credits_earliest_remaining") or 0)
+                            except ValueError:
+                                pass
+                low_wb = _get_float_cfg("WB2API_LOW_CREDITS_WARN", 300.0)
+                exp_hours = _get_float_cfg("WB2API_EXPIRY_WARN_HOURS", 72.0)
+                if 0 < total_credits <= low_wb:
+                    alerts.append(
+                        {
+                            "level": "danger" if total_credits <= 50 else "warn",
+                            "source": "WorkBuddy 积分",
+                            "message": f"仅剩 {total_credits} 积分（≤ {int(low_wb)}）",
+                            "suggestion": "建议切至 `team='daily_free'` 或待签到补充。",
+                        }
+                    )
+                if earliest_sec is not None and 0 < earliest_sec <= exp_hours * 3600 and earliest_rem > 0:
+                    hrs = max(1, int(earliest_sec // 3600))
+                    alerts.append(
+                        {
+                            "level": "warn",
+                            "source": "WorkBuddy 临期积分",
+                            "message": f"{earliest_rem} 积分将于约 {hrs} 小时后过期",
+                            "suggestion": "可优先用 `team='credits'` 消耗。",
+                        }
+                    )
+            except Exception:
+                pass
+
+    # 4. Daily bridge token soft alert
+    daily_tok_warn = _get_float_cfg("DAILY_TOKEN_WARN", 500000.0)
+    if daily_tok_warn > 0:
+        bu = _read_bridge_usage()
+        today_toks = int(bu.get("today_tokens") or 0)
+        if today_toks >= daily_tok_warn:
+            alerts.append(
+                {
+                    "level": "warn",
+                    "source": "今日累计用量",
+                    "message": f"今日外部桥接已消耗 {today_toks:,} tokens",
+                    "suggestion": "建议对长文件使用 `path:start-end` 行号切片或 `git_diff=True`。",
+                }
+            )
+
+    return alerts
+
+
+def _format_alert_banner(alerts: list[dict[str, str]]) -> str:
+    if not alerts:
+        return ""
+    lines = ["> ⚠️ **额度与限流提醒（Proactive Quota Alert）**"]
+    for a in alerts:
+        icon = "🔴" if a.get("level") == "danger" else "🟡"
+        lines.append(f"> - {icon} **{a.get('source')}**：{a.get('message')} — {a.get('suggestion')}")
+    return "\n".join(lines)
 
 
 # Auto-fallback pool used when a team member's primary/explicit fallbacks are not configured locally.
@@ -967,7 +1352,12 @@ async def _call_openai_compat(
                             latency_ms=latency_ms,
                             error=f"HTTP {resp.status_code}: {body_preview}",
                         )
-                        return f"ERROR [{provider_label}] HTTP {resp.status_code} ({model}):\n{body_preview}"
+                        quota_hint = (
+                            "\n> ⚠️ [额度/限流提醒] 该渠道可能额度不足或触发限流，建议切换至 `team='daily_free'`（魔搭每日免费重置）或调用 `open_quota_panel` 查看各平台剩余额度。"
+                            if (resp.status_code in (402, 429) or _is_quota_error_text(body_preview)) and _quota_alerts_enabled()
+                            else ""
+                        )
+                        return f"ERROR [{provider_label}] HTTP {resp.status_code} ({model}):\n{body_preview}{quota_hint}"
 
                     ctype = (resp.headers.get("content-type") or "").lower()
                     if "application/json" in ctype and "event-stream" not in ctype:
@@ -1197,7 +1587,12 @@ async def _call_anthropic_messages(
                             latency_ms=latency_ms,
                             error=f"HTTP {resp.status_code}: {body_preview}",
                         )
-                        return f"ERROR [{provider_label}] HTTP {resp.status_code} ({model}):\n{body_preview}"
+                        quota_hint = (
+                            "\n> ⚠️ [额度/限流提醒] Anthropic 接口触发额度不足或限流（HTTP 402/429/529），建议改用 `team='daily_free'`、切至 Antigravity 内置额度，或调用 `open_quota_panel` 检查余额。"
+                            if (resp.status_code in (402, 429, 529) or _is_quota_error_text(body_preview)) and _quota_alerts_enabled()
+                            else ""
+                        )
+                        return f"ERROR [{provider_label}] HTTP {resp.status_code} ({model}):\n{body_preview}{quota_hint}"
 
                     ctype = (resp.headers.get("content-type") or "").lower()
                     if "application/json" in ctype and "event-stream" not in ctype:
@@ -1901,12 +2296,20 @@ async def multi_model_review(
 
     results = await asyncio.gather(*(_dispatch(t) for t in targets), return_exceptions=True)
     sections: list[str] = []
+    pairs: list[tuple[str, str]] = []
     for item in results:
         if isinstance(item, Exception):
-            sections.append(f"## Target Error\n{type(item).__name__}: {item}")
+            err_txt = f"{type(item).__name__}: {item}"
+            pairs.append(("Target Error", err_txt))
+            sections.append(f"## Target Error\n{err_txt}")
         else:
             label, text = item
+            pairs.append((label, text))
             sections.append(f"## [{label}]\n\n{text}")
+    alerts = await _collect_fast_runtime_alerts(pairs)
+    banner = _format_alert_banner(alerts)
+    if banner:
+        sections.insert(0, banner)
     return "\n\n---\n\n".join(sections)
 
 
@@ -1914,7 +2317,10 @@ async def multi_model_review(
 async def list_teams() -> str:
     """List all curated multi-model expert team presets (merged with optional external `teams.json`) available for `run_team`."""
     teams_map, note = _load_teams()
-    lines: list[str] = ["Available Multi-Model Expert Teams (`run_team`):"]
+    lines: list[str] = [
+        "Available Multi-Model Expert Teams (`run_team`):",
+        "- Tip: pass `team='auto'` to let the server auto-select the best team (`code` / `paper` / `fast` / `redteam` / `daily_free` / `core`) based on files, git_diff, and prompt.",
+    ]
     if note:
         lines.append(f"_Custom config: {note}_")
     lines.append("")
@@ -1936,26 +2342,26 @@ async def list_teams() -> str:
 @mcp.tool()
 async def run_team(
     prompt: str,
-    team: str = "core",
+    team: str = "auto",
     file_paths: list[str] | None = None,
     git_diff: bool = False,
     extra_context: str = "",
-    output_format: str = "concise",
+    output_format: str = "auto",
     include_codex: bool = False,
     workdir: str = "",
     include_reasoning: bool = False,
     reasoning_effort: str = "",
     timeout_sec: int = 120,
 ) -> str:
-    """Run a curated multi-model expert team in parallel with SSE streaming, TTFB circuit-breaking, and dynamic configured-backend failover.
+    """Run a curated multi-model expert team in parallel with auto team selection, SSE streaming, TTFB circuit-breaking, dynamic failover, and proactive low-quota alerts.
 
     Args:
         prompt: The question, task, or review request for the team.
-        team: Preset team name (or custom team from `teams.json`): 'core', 'paper', 'code', 'redteam', 'fast', 'credits', 'daily_free'.
+        team: 'auto' (default: auto-selects `code`/`paper`/`fast`/`redteam`/`daily_free`/`core` by task/files/git_diff), or an explicit preset/custom team name.
         file_paths: Optional local text file paths (supports `path:start-end` line slices; sensitive files automatically blocked).
         git_diff: If True, collect staged + unstaged `git diff` from `workdir` (read-only) and attach it for review.
         extra_context: Optional shared background instructions appended to each member's system prompt.
-        output_format: 'concise' (default <=1000 chars bullet points) or 'structured' (strict [Location | Severity P0/P1/P2 | Evidence | Fix] format).
+        output_format: 'auto' (uses 'structured' for code/paper/redteam and 'concise' for others), 'concise', or 'structured' ([P0/P1/P2 | Location | Evidence | Fix]).
         include_codex: Opt-in only (not recommended for routine use); adds local read-only Codex CLI as an extra reviewer.
         workdir: Optional workspace path passed to git_diff / Codex.
         include_reasoning: When True, include reasoning_content if returned by reasoning models.
@@ -1963,9 +2369,14 @@ async def run_team(
         timeout_sec: Total wall-clock budget per member in seconds (default 120, kept safely under Antigravity's 180s MCP limit).
     """
     teams_map, _ = _load_teams()
-    key = team.strip().lower()
+    raw_key = team.strip().lower()
+    auto_reason = ""
+    if not raw_key or raw_key == "auto":
+        key, auto_reason = _select_auto_team(prompt, file_paths, git_diff, teams_map)
+    else:
+        key = raw_key
     if key not in teams_map:
-        valid = ", ".join(f"'{k}'" for k in teams_map)
+        valid = ", ".join(f"'{k}'" for k in ("auto", *teams_map.keys()))
         return f"ERROR: Unknown team '{team}'. Valid teams: {valid}. Call `list_teams` for details."
 
     team_cfg = teams_map[key]
@@ -1989,7 +2400,11 @@ async def run_team(
 
     total_budget = max(20, min(int(timeout_sec), 165))
     eff = reasoning_effort.strip() or ("low" if key == "fast" else "medium")
-    fmt_mode = output_format.strip().lower()
+    fmt_raw = output_format.strip().lower()
+    if not fmt_raw or fmt_raw == "auto":
+        fmt_mode = "structured" if key in ("code", "paper", "redteam") else "concise"
+    else:
+        fmt_mode = fmt_raw
     if fmt_mode == "structured":
         format_guide = (
             "\n输出要求：严格按清单条目输出，每条必须包含 `[严重度 P0/P1/P2] | 定位(文件/章节/公式) | 证据/反例 | 最小修改建议`，"
@@ -2138,14 +2553,23 @@ async def run_team(
         return role_label, "\n\n".join(errors) if errors else f"ERROR: All routes failed for `{role_label}`."
 
     results = await asyncio.gather(*(_run_member(m, idx) for idx, m in enumerate(members)), return_exceptions=True)
-    header = f"# Team Run: `{key}` — {team_cfg['title']} ({len(members)} members)\n"
+    route_tag = f" (auto -> `{key}`: {auto_reason}, format=`{fmt_mode}`)" if auto_reason else f" (format=`{fmt_mode}`)"
+    header = f"# Team Run: `{key}` — {team_cfg['title']} ({len(members)} members){route_tag}\n"
     sections: list[str] = [header]
+    pairs: list[tuple[str, str]] = []
     for item in results:
         if isinstance(item, Exception):
-            sections.append(f"## Member Error\n{type(item).__name__}: {item}")
+            err_txt = f"{type(item).__name__}: {item}"
+            pairs.append(("Member Error", err_txt))
+            sections.append(f"## Member Error\n{err_txt}")
         else:
             role_label, text = item
+            pairs.append((role_label, text))
             sections.append(f"## {role_label}\n\n{text}")
+    alerts = await _collect_fast_runtime_alerts(pairs)
+    banner = _format_alert_banner(alerts)
+    if banner:
+        sections.insert(1, banner)
     return "\n\n---\n\n".join(sections)
 
 
@@ -2762,7 +3186,7 @@ async def _collect_quota_snapshot() -> dict[str, Any]:
         }
         for tid, info in teams_map.items()
     ]
-    return {
+    snap: dict[str, Any] = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "local_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "config_info": {
@@ -2772,6 +3196,7 @@ async def _collect_quota_snapshot() -> dict[str, Any]:
             "teams_custom": TEAMS_FILE.is_file(),
             "teams_note": teams_note,
             "enable_codex": _codex_enabled(),
+            "quota_alerts_enabled": _quota_alerts_enabled(),
         },
         "deepseek": ds,
         "anthropic": ant,
@@ -2782,10 +3207,18 @@ async def _collect_quota_snapshot() -> dict[str, Any]:
         "bridge_usage": bridge,
         "teams": teams_meta,
     }
+    snap["alerts"] = _build_snapshot_alerts(snap)
+    return snap
 
 
 def _format_quota_summary(snap: dict[str, Any]) -> str:
     lines: list[str] = [f"多模型额度快照 ({snap['local_time']}):"]
+    alerts = snap.get("alerts") or []
+    if alerts:
+        lines.append("⚠️ 额度与状态预警:")
+        for a in alerts:
+            icon = "[严重]" if a.get("level") == "danger" else "[提醒]"
+            lines.append(f"  - {icon} {a.get('source')}: {a.get('message')} -> {a.get('suggestion')}")
     ds = snap["deepseek"]
     if ds["configured"]:
         if ds["status"] == "ok" and ds["balances"]:

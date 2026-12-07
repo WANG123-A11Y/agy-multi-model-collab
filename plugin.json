@@ -1,8 +1,8 @@
 {
   "name": "agy-multi-model-collab",
   "displayName": "Multi-Model Collab & Quota Dashboard",
-  "version": "1.1.0",
-  "description": "Orchestrate role-specialized multi-model review teams (Anthropic Claude, DeepSeek, Qwen, Kimi, GLM, MiniMax, ModelScope, DashScope, WorkBuddy, our-free-model, and custom teams.json) with SSE streaming, TTFB circuit-breaking, git diff review, sensitive-file guard, and a native interactive Antigravity Quota & Usage Dashboard.",
+  "version": "1.2.0",
+  "description": "Lead-coordinator multi-model orchestrator for Google Antigravity (Gemini leads execution & verification while auto-routing external expert teams for cross-review) with proactive low-quota alerts, Anthropic Claude support, SSE streaming, TTFB failover, and an interactive Quota Dashboard.",
   "author": {
     "name": "WANG123-A11Y",
     "url": "https://github.com/WANG123-A11Y"

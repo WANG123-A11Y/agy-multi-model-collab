@@ -154,6 +154,12 @@ type QuotaSnapshot = {
     description: string;
     members: string[];
   }>;
+  alerts?: Array<{
+    level: 'danger' | 'warn' | string;
+    source: string;
+    message: string;
+    suggestion: string;
+  }>;
 };
 
 let currentSnap: QuotaSnapshot | null = null;
@@ -649,6 +655,17 @@ function render(): void {
       }</div>`
     : '';
 
+  const alertItems = currentSnap.alerts || [];
+  const alertsHtml = alertItems.length
+    ? `<div style="display:flex;flex-direction:column;gap:6px">${alertItems
+        .map((a) => {
+          const cls = a.level === 'danger' ? 'err-box' : 'warn-box';
+          const icon = a.level === 'danger' ? '🔴' : '⚠️';
+          return `<div class="${cls}">${icon} <strong>${esc(a.source)}</strong>：${esc(a.message)}<div class="tiny" style="opacity:.9;margin-top:2px">${esc(a.suggestion)}</div></div>`;
+        })
+        .join('')}</div>`
+    : '';
+
   root.innerHTML = `
     <div class="wrap">
       <header class="topbar">
@@ -662,6 +679,7 @@ function render(): void {
         </div>
       </header>
       ${lastError ? `<div class="err-box">${esc(lastError)}</div>` : ''}
+      ${alertsHtml}
       ${cardsHtml ? `<div class="grid">${cardsHtml}</div>` : emptyGuide}
       <section class="card details-card">
         <div class="tabs">
@@ -702,7 +720,7 @@ function bindEvents(): void {
   });
 }
 
-const app = new App({ name: 'Multi-Model Quota', version: '1.1.0' }, {});
+const app = new App({ name: 'Multi-Model Quota', version: '1.2.0' }, {});
 
 async function refreshLive(): Promise<void> {
   if (isRefreshing) return;

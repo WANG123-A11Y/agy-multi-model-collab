@@ -217,6 +217,77 @@ class TestBridgeServer(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(len(lines), 10)
         self.assertIn('"m19"', lines[-1])
 
+    def test_auto_team_selection_rules(self) -> None:
+        teams_map, _ = self.srv._load_teams()
+        self.assertEqual(self.srv._select_auto_team("帮我审一下", ["solver.py:1-80"], False, teams_map)[0], "code")
+        self.assertEqual(self.srv._select_auto_team("检查一下改动", None, True, teams_map)[0], "code")
+        self.assertEqual(self.srv._select_auto_team("审一下这章", ["paper.tex:10-200"], False, teams_map)[0], "paper")
+        self.assertEqual(self.srv._select_auto_team("快速给个第二意见", None, False, teams_map)[0], "fast")
+        self.assertEqual(self.srv._select_auto_team("做一次终审红队压测", None, False, teams_map)[0], "redteam")
+        self.assertEqual(self.srv._select_auto_team("走白嫖每日免费团看看", None, False, teams_map)[0], "daily_free")
+        self.assertEqual(self.srv._select_auto_team("帮我分析这个方案", None, False, teams_map)[0], "core")
+
+    async def test_proactive_quota_alerts_on_low_balance_and_429(self) -> None:
+        # 1. Snapshot alerts for low DeepSeek balance, low/expiring WorkBuddy credits, and recent 429
+        fake_snap = {
+            "deepseek": {
+                "configured": True,
+                "status": "ok",
+                "is_available": True,
+                "balances": [{"currency": "CNY", "total_balance": "2.30"}],
+                "error": "",
+            },
+            "anthropic": {"configured": False, "status": "unconfigured"},
+            "wb2api": {
+                "configured": True,
+                "listening": True,
+                "total_accounts": 1,
+                "healthy_accounts": 1,
+                "credits": 180,
+                "earliest_expiry_in_sec": 12 * 3600,
+                "earliest_remaining": 120,
+            },
+            "ourfreemodel": {"configured": False, "listening": False, "providers": []},
+            "extra_providers": [],
+            "codex": {"enabled": False},
+            "bridge_usage": {
+                "today_tokens": 600000,
+                "recent": [{"provider": "dashscope", "model": "qwen4-max", "ok": False, "error": "HTTP 429 Too Many Requests"}],
+            },
+        }
+        alerts = self.srv._build_snapshot_alerts(fake_snap)
+        sources = {a["source"] for a in alerts}
+        self.assertIn("DeepSeek 官方 API", sources)
+        self.assertIn("WorkBuddy (wb2api)", sources)
+        self.assertIn("今日总用量", sources)
+        self.assertIn("近期调用限流/缺额", sources)
+
+        # Disabled via QUOTA_ALERT_ENABLED=0
+        with mock.patch.dict(os.environ, {"QUOTA_ALERT_ENABLED": "0"}, clear=False):
+            self.assertEqual(self.srv._build_snapshot_alerts(fake_snap), [])
+
+        # 2. Runtime alert banner when run_team hits HTTP 402/429
+        self.srv.ENV_FILE.write_text("DEEPSEEK_API_KEY=dummy-key\n", encoding="utf-8")
+        self.srv._DS_BALANCE_CACHE["ts"] = 9999999999.0
+        self.srv._DS_BALANCE_CACHE["data"] = {
+            "status": "ok",
+            "is_available": True,
+            "balances": [{"currency": "CNY", "total_balance": "1.50"}],
+        }
+
+        async def fake_429(*args, **kwargs):
+            return "ERROR [deepseek] HTTP 429 (deepseek-v4-pro):\nrate limit exceeded"
+
+        clean_env = {k: v for k, v in os.environ.items() if not k.endswith("_API_KEY") and k != "WB2API_DIR"}
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            with mock.patch.object(self.srv, "ask_deepseek", side_effect=fake_429):
+                with mock.patch.object(Path, "is_dir", return_value=False):
+                    report = await self.srv.run_team(prompt="审一下这段代码 bug", team="auto")
+        self.assertIn("auto -> `code`", report)
+        self.assertIn("format=`structured`", report)
+        self.assertIn("额度与限流提醒", report)
+        self.assertIn("daily_free", report)
+
 
 if __name__ == "__main__":
     unittest.main()

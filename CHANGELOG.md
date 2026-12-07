@@ -1,5 +1,14 @@
 # Changelog
 
+## [v1.2.0] - 2026-12-07
+
+### Added
+- **Lead-Coordinator 自动协作模式（`team="auto"` + `output_format="auto"`）**：将「Antigravity 主控（推荐 Gemini）主导干活与实证核查 + 外部专家团自动按任务选团交叉审核 + 关键节点按需拉 Claude 终审」固化进插件与 `SKILL.md`；`run_team` 默认按文件扩展名、`git_diff` 与提示词自动路由至 `code` / `paper` / `fast` / `redteam` / `daily_free` / `credits` / `core` 并自动匹配结构化输出。
+- **全链路主动额度与限流预警（Proactive Quota Alert）**：
+  - 调用 `run_team`、`multi_model_review` 或单模型工具时，自动检测 DeepSeek 低余额（10 分钟缓存零阻塞）、WorkBuddy 积分偏低/临期过期、当日高 Token 消耗及 HTTP 402/429/529 缺额限流报错；平时静默无打扰，触发时在返回顶部醒目提醒并给出切换 `daily_free` / 打开额度看板的建议。
+  - 额度看板（`ui/app.ts` / `quota_app.html`）顶部新增红/黄多级预警横幅，`_format_quota_summary` 同步置顶输出。
+  - 新增可配置预警参数：`QUOTA_ALERT_ENABLED`、`DEEPSEEK_LOW_BALANCE_WARN`、`WB2API_LOW_CREDITS_WARN`、`WB2API_EXPIRY_WARN_HOURS`、`DAILY_TOKEN_WARN`。
+
 ## [v1.1.0] - 2026-12-07
 
 ### Added

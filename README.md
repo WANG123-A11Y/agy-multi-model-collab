@@ -8,7 +8,13 @@
 
 ## 核心特性 / Features
 
-- **7 支带角色分工的预设专家团队（`run_team`）+ 外置 `teams.json` 自定义**：内置 `core`（三巨头核心团）、`paper`（5 专家论文审稿团）、`code`（4 专家代码与 Bug 猎人团）、`redteam`（6 家族红队压测团）、`fast`（极速 3 人团）、`credits`（WorkBuddy 消积分团）、`daily_free`（魔搭每日重置白嫖团）；支持在 `${PLUGIN_DATA}/teams.json` 热定义专属团队与多级备线，并按本机已配置 API Key **自动动态选路降级**（外部用户哪怕只填了 1–2 个平台的 Key 也能直接跑通，不再大面积报错）。
+- **Antigravity 主控（推荐 Gemini）主导 + 一键自动选团审核（`team="auto"`）**：
+  - 推荐以 **Antigravity Gemini** 担任总指挥负责拆需求、改文件、跑测试与实证核验，外部专家团专注交叉审稿、数学推导与反例挑刺；
+  - `run_team` 默认支持 `team="auto"` 与 `output_format="auto"`，根据代码文件、`git_diff`、论文文件或任务意图**自动选择最合适的专家团**（`code` / `paper` / `fast` / `redteam` / `daily_free` / `credits` / `core`），无需手动记口令；
+  - 内置 7 支角色分工团队，并支持 `${PLUGIN_DATA}/teams.json` 热自定义团队与多级备线，按本机已配置 API Key **自动动态选路降级**。
+- **主动额度与限流预警（Proactive Quota Alert）**：
+  - 每次 `run_team` / `multi_model_review` / 单模型调用结束后，毫秒级自检 **DeepSeek 余额阈值（默认 ≤ 5 CNY）**、**WorkBuddy 积分偏低（≤ 300）或临期过期（≤ 72h）**、**当日高用量阈值** 以及 **HTTP 402/429/529 限流缺额报错**；
+  - 平时额度充足完全静默零打扰；一旦偏低或限流，立刻在返回顶部与「多模型额度」看板顶部弹出醒目告警横幅并推荐切换至 `daily_free` 等免费池（全部阈值可在 `bridge.env` 自定义或关闭）。
 - **原生 Antigravity MCP App 交互额度窗口（`open_quota_panel`）**：
   - 同时挂载在右侧边栏 **`+` 菜单** 与左侧导航栏全屏入口（标题：**多模型额度**）；
   - 自动跟随亮/暗主题，支持窗口内一键热刷新；
@@ -87,7 +93,10 @@ git clone https://github.com/WANG123-A11Y/agy-multi-model-collab.git ~/.gemini/c
 在 Antigravity 任意对话里直接说：
 
 - **打开额度窗口**：“看下额度” / “打开多模型额度窗口”（也可在右侧辅助栏点 **`+` → 多模型额度** 或左侧导航栏打开）
-- **一键召唤预设团队**：
+- **主控领导自动选团（推荐，不用记团队名）**：
+  - 直接说：`帮我把把关 / 审一下刚改的代码`（主控 Gemini 自动调用 `run_team(team="auto", git_diff=True)` → 自动路由 `code` + 结构化输出，并逐条核验落地修复）
+  - 直接说：`帮我审一下 @paper.tex:120-280`（自动路由 `paper` 5 专家团按行切片审稿）
+- **手动指定预设团队**：
   - `用核心团审一下 @某文件`（`core`）
   - `用论文审稿团查一下 @paper.tex`（`paper`）
   - `用代码团给 @solver.py 找 bug`（`code`）

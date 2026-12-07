@@ -1,24 +1,35 @@
 ---
 name: multi-model-collab
 description: >-
-  Use when the user asks to consult, cross-review, audit, or collaborate with
-  external AI models or preset multi-model teams locally, OR wants to view
-  remaining quota/balance in the interactive dashboard (核心团/三巨头, 论文审稿团,
-  代码团, 红队团, 极速团, 消积分团/省钱团, 白嫖团/魔搭团, 额度窗口/多模型额度,
-  ChatGPT/Codex, DeepSeek, ModelScope, DashScope, WorkBuddy, or OpenAI-compatible
-  gateways via multi-model-bridge MCP).
+  Use when the user asks to consult, cross-review, audit, check, or collaborate
+  with external AI models or preset multi-model teams locally, OR finishes key
+  code/paper milestones needing automatic cross-review led by Antigravity's
+  host model (recommended: Gemini as lead coordinator), OR wants to view
+  remaining quota/balance and low-quota alerts in the interactive dashboard
+  (自动审一下/把把关/核心团/论文审稿团/代码团/红队团/极速团/消积分团/白嫖团/
+  额度窗口/多模型额度, Anthropic Claude, DeepSeek, ModelScope, DashScope,
+  WorkBuddy, or OpenAI-compatible gateways via multi-model-bridge MCP).
 ---
 
-# Multi-Model Expert Team Workflow
+# Lead-Coordinator Multi-Model Workflow
 
-Use the `multi-model-bridge` MCP server to summon role-specialized multi-model review teams or individual external models, then act as the **chief coordinator** who verifies concrete findings against local workspace files and synthesizes a unified decision.
+Adopt the **Antigravity Lead-Coordinator Pattern** (recommended: **Antigravity Gemini** as lead coordinator):
 
-## One-Call Preset Teams (`run_team`, SSE Streaming + Auto-Fallback)
+1. **Host Model Leads Execution & Verification**: Antigravity's host model owns planning, full-repo reads, editing files, running tests, and verifying every external claim against real files before changing anything. External models focus on **cross-review, math/logic verification, counterexamples, and blind-spot hunting**—never blindly paste large external rewrites.
+2. **Automatic Cross-Review Calling (`team="auto"`)**: Whenever the user asks to review/audit/check code, diffs, formulas, or manuscript sections—or after completing a major code/paper milestone when review is requested—automatically call `run_team(prompt=..., team="auto", ...)` without forcing the user to remember team IDs:
+   - Code / Git changes -> auto-selects `code` + `structured` output (pass `git_diff=True, workdir=<repo>` for working-tree edits or `file_paths=["path:start-end"]` for targeted slices).
+   - Academic paper / math modeling -> auto-selects `paper` + `structured` output (review section-by-section via line slices).
+   - Quick sanity check -> `fast`; final pre-delivery stress test -> `redteam`; zero-cost daily pool -> `daily_free`.
+3. **Proactive Low-Quota & Rate-Limit Alerts**: `run_team`, `multi_model_review`, and `open_quota_panel` automatically detect low balances, expiring WorkBuddy credits, daily high token usage, and HTTP 402/429 quota errors, prepending a `⚠️ 额度与限流提醒` banner. **Always surface these alerts prominently to the user** and recommend switching to `team="daily_free"` (daily-reset ModelScope free pool) or opening `open_quota_panel` / `Usage Monitor` when quota runs low.
+4. **Reserve Antigravity Claude for High-Leverage Decisions**: Keep routine orchestration on Antigravity Gemini + external free/credit pools; bring in Antigravity's built-in Claude quota for final architecture sign-off or high-stakes reviews via `/swarm` (only when the user invokes `/swarm`) or via `ask_anthropic` when `ANTHROPIC_API_KEY` is configured.
 
-Prefer `run_team(prompt=..., team=..., file_paths=[...])` whenever the user asks for a team review:
+## One-Call Preset Teams (`run_team`, `team="auto"` Default)
+
+Prefer `run_team(prompt=..., team="auto", file_paths=[...])` (or specify an explicit `team` below):
 
 | Trigger | `team` | Roles & Routing (Primary -> Auto-Fallback) |
 | :--- | :--- | :--- |
+| 自动选团 / 帮我审一下 / 把把关 | `auto` | Auto-picks `code` / `paper` / `fast` / `redteam` / `daily_free` / `credits` / `core` from files, `git_diff`, and prompt |
 | 核心团 / 三巨头 / 默认联审 | `core` | DeepSeek V4 Pro (`wb2api -> dashscope`) + Qwen4 Max (`dashscope -> qodercn`) + Kimi K3.1 Pro (`wb2api -> dashscope`) |
 | 论文审稿团 / 论文团 | `paper` | 5 experts: DeepSeek V4 Pro (math/data) + Kimi K3.1 Pro (structure) + Qwen4 Max (academic prose) + GLM-5.4 (methodology) + MiniMax (blind spots) |
 | 代码团 / 找 Bug | `code` | 4 experts: DeepSeek V4 Pro (algorithms) + GLM-5.4 (architecture/bugs) + Qwen4 Max (standards) + MiniMax M4 (security/edge cases) |

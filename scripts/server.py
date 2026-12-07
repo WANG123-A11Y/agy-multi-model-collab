@@ -688,9 +688,12 @@ TEAMS: dict[str, dict[str, Any]] = {
                 ),
             },
             {
-                "role": "评审盲区与反例审稿人 (MiniMax 旗舰)",
-                "target": "ourfreemodel:qodercn/mmodel",
-                "fallback": "wb2api:cn:minimax-m4",
+                "role": "评审盲区与反例审稿人 (MiniMax M4 / Nemotron-550B)",
+                "target": "wb2api:cn:minimax-m4",
+                "fallbacks": [
+                    "ourfreemodel:nvidia/nemotron-3-ultra-550b-a55b:free",
+                    "ourfreemodel:qodercn/mmodel",
+                ],
                 "system": (
                     "你担任论文审稿团的【评审盲区与反例审稿人】。"
                     "重点站在挑剔审稿人角度找出容易被追问的弱点、过度宣称、缺失对照或未解释的异常结果。"
@@ -802,9 +805,9 @@ TEAMS: dict[str, dict[str, Any]] = {
                 "system": "请简洁指出最关键的结构/代码/表达问题及改法（控制在 5 条以内）。",
             },
             {
-                "role": "快速反例质检 (MiniMax 旗舰)",
-                "target": "ourfreemodel:qodercn/mmodel",
-                "fallback": "wb2api:cn:mimo-v2.6-pro",
+                "role": "快速反例质检 (Kilo Free / MiniMax)",
+                "target": "ourfreemodel:kilo-auto/free",
+                "fallbacks": ["wb2api:cn:mimo-v2.6-pro", "ourfreemodel:qodercn/mmodel"],
                 "system": "请简洁指出最容易踩坑的边界问题或反对意见（控制在 5 条以内）。",
             },
         ],
@@ -884,9 +887,12 @@ TEAMS: dict[str, dict[str, Any]] = {
                 ),
             },
             {
-                "role": "反例与盲区挑刺官 (MiniMax 旗舰)",
-                "target": "ourfreemodel:qodercn/mmodel",
-                "fallback": "modelscope:XingChen-AGI/Xing4.1-Preview",
+                "role": "反例与盲区挑刺官 (Nemotron-550B / Kilo Free)",
+                "target": "ourfreemodel:nvidia/nemotron-3-ultra-550b-a55b:free",
+                "fallbacks": [
+                    "modelscope:XingChen-AGI/Xing4.1-Preview",
+                    "ourfreemodel:kilo-auto/free",
+                ],
                 "system": (
                     "你担任多模型专家团的【反例与盲区挑刺官】。"
                     "专门找最容易被忽略的极端边界、反例与过度宣称。"
@@ -960,7 +966,11 @@ def _is_spec_configured(spec: str) -> bool:
     if lower.startswith("wb2api:") or lower.startswith("wb:"):
         return bool(_get_cfg("WB2API_API_KEY") or _get_cfg("WB2API_DIR"))
     if lower.startswith("ourfreemodel:") or lower.startswith("ofm:"):
-        return bool(_get_cfg("OURFREEMODEL_API_KEY") or (Path.home() / ".dsh" / "channel-pack").is_dir())
+        return bool(
+            _get_cfg("OURFREEMODEL_API_KEY")
+            or (Path.home() / ".our-free-model").is_dir()
+            or (Path.home() / ".dsh" / "channel-pack").is_dir()
+        )
     if ":" in raw:
         prefix = raw.split(":", 1)[0].strip().lower()
         if prefix in EXTRA_PROVIDERS:
@@ -2853,11 +2863,13 @@ async def _fetch_ourfreemodel_quota() -> dict[str, Any]:
         else:
             gateway_error = f"HTTP {r.status_code}"
     except httpx.ConnectError:
-        gateway_error = "网关未监听（请保持 DeepSeek Harness 在后台运行）"
+        gateway_error = "网关未监听（请启动 our-free-model 独立服务或 DeepSeek Harness）"
     except Exception as exc:
         gateway_error = f"{type(exc).__name__}: {exc}"
 
-    dsh_dir = Path.home() / ".dsh" / "channel-pack"
+    standalone_dir = Path.home() / ".our-free-model" / "channel-pack"
+    legacy_dsh_dir = Path.home() / ".dsh" / "channel-pack"
+    dsh_dir = standalone_dir if (standalone_dir.is_dir() or ":18900" in base_url) else legacy_dsh_dir
     providers: dict[str, dict[str, Any]] = {}
 
     # 1. Read strictly non-secret account metadata (enabled, expiry, cooldowns)
@@ -2990,7 +3002,7 @@ async def _fetch_ourfreemodel_quota() -> dict[str, Any]:
     provider_list = sorted(providers.values(), key=_prov_sort)
     today_models.sort(key=lambda x: (-x["total_tokens"], -x["requests"]))
 
-    configured = bool(api_key or listening or dsh_dir.is_dir())
+    configured = bool(api_key or listening or standalone_dir.parent.is_dir() or legacy_dsh_dir.is_dir())
     return {
         "configured": configured,
         "listening": listening,

@@ -2366,6 +2366,7 @@ async def run_team(
     git_diff: bool = False,
     extra_context: str = "",
     output_format: str = "auto",
+    peer_review: bool = False,
     include_codex: bool = False,
     workdir: str = "",
     include_reasoning: bool = False,
@@ -2373,7 +2374,7 @@ async def run_team(
     save_report_path: str = "",
     timeout_sec: int = 120,
 ) -> str:
-    """Run a curated multi-model expert team in parallel with auto team selection, SSE streaming, TTFB circuit-breaking, dynamic failover, optional report archiving, and proactive low-quota alerts.
+    """Run a curated multi-model expert team in parallel with auto team selection, SSE streaming, TTFB circuit-breaking, dynamic failover, optional LLM-Council anonymous peer review, report archiving, and proactive low-quota alerts.
 
     Args:
         prompt: The question, task, or review request for the team.
@@ -2382,6 +2383,7 @@ async def run_team(
         git_diff: If True, collect staged + unstaged `git diff` from `workdir` (read-only) and attach it for review.
         extra_context: Optional shared background instructions appended to each member's system prompt.
         output_format: 'auto' (uses 'structured' for code/paper/redteam and 'concise' for others), 'concise', or 'structured' ([P0/P1/P2 | Location | Evidence | Fix]).
+        peer_review: If True (LLM-Council Stage 2), anonymize Stage-1 expert outputs as Expert A/B/C and run a focused 2-reviewer blind cross-examination before Chairman synthesis. Best for high-stakes decisions or deep P0 conflicts.
         include_codex: Opt-in only (not recommended for routine use); adds local read-only Codex CLI as an extra reviewer.
         workdir: Optional workspace path passed to git_diff / Codex.
         include_reasoning: When True, include reasoning_content if returned by reasoning models.
@@ -2573,11 +2575,14 @@ async def run_team(
 
         return role_label, "\n\n".join(errors) if errors else f"ERROR: All routes failed for `{role_label}`."
 
+    t_team_start = time.monotonic()
     results = await asyncio.gather(*(_run_member(m, idx) for idx, m in enumerate(members)), return_exceptions=True)
     route_tag = f" (auto -> `{key}`: {auto_reason}, format=`{fmt_mode}`)" if auto_reason else f" (format=`{fmt_mode}`)"
-    header = f"# Team Run: `{key}` — {team_cfg['title']} ({len(members)} members){route_tag}\n"
+    council_tag = " + Stage-2 Anonymous Peer Review" if peer_review else ""
+    header = f"# Team Run: `{key}` — {team_cfg['title']} ({len(members)} members){route_tag}{council_tag}\n"
     sections: list[str] = [header]
     pairs: list[tuple[str, str]] = []
+    valid_stage1: list[tuple[str, str]] = []
     for item in results:
         if isinstance(item, Exception):
             err_txt = f"{type(item).__name__}: {item}"
@@ -2587,6 +2592,91 @@ async def run_team(
             role_label, text = item
             pairs.append((role_label, text))
             sections.append(f"## {role_label}\n\n{text}")
+            if not text.lstrip().startswith("ERROR") and "[Fallback" not in text[:120]:
+                valid_stage1.append((role_label, text))
+
+    # Optional LLM-Council Stage 2: Anonymized Peer Cross-Examination (Expert A/B/C...)
+    if peer_review and len(valid_stage1) >= 2:
+        rem_stage2 = int(min(total_budget + 35, 165) - (time.monotonic() - t_team_start))
+        if rem_stage2 >= 25:
+            anon_blocks: list[str] = []
+            anon_key_lines: list[str] = []
+            for idx_s, (r_label, r_text) in enumerate(valid_stage1):
+                code = chr(ord("A") + idx_s) if idx_s < 26 else str(idx_s + 1)
+                # Strip provider footer & route banners so Stage-2 judges cannot see model/provider identity.
+                cleaned_body = re.sub(r"\n---\n\[[^\]]+\]\s*$", "", r_text.strip(), flags=re.DOTALL)
+                cleaned_body = re.sub(r"^> \[主路线[^\n]+\]\s*", "", cleaned_body).strip()
+                anon_blocks.append(f"### 专家 {code}\n{cleaned_body[:3200]}")
+                anon_key_lines.append(f"- **专家 {code}** = {r_label}")
+
+            stage2_prompt = (
+                f"原始任务：\n{prompt[:1500]}\n\n"
+                "以下是多位匿名专家的独立初审意见（已隐去模型身份以消除品牌偏见）：\n\n"
+                + "\n\n".join(anon_blocks)
+                + "\n\n请你作为独立交叉评审官，严格完成以下三项（总字数 ≤ 700 字）：\n"
+                "1. **最强实锤排序**：哪位专家（如 专家 A/B）指出的核心硬伤最具说服力？说明依据；\n"
+                "2. **抓出疑似误报/幻觉**：哪位专家的哪条意见缺乏依据、自相矛盾或属于吹毛求疵？\n"
+                "3. **独苗高价值发现**：有没有仅由某一位专家独自发现、但极可能真实致命的盲区？"
+            )
+            stage2_sys = (
+                "你担任 LLM Council 第二阶段【匿名交叉评审官】。"
+                "你不知道各专家背后的模型品牌，只能基于逻辑严密性、反例质量与证据力度客观评判。"
+            )
+            # Pick up to 2 distinct configured routes for Stage 2 judges
+            judge_specs: list[str] = []
+            for m in members:
+                cand = str(m.get("target") or "").strip()
+                if cand and cand not in judge_specs and _is_spec_configured(cand):
+                    judge_specs.append(cand)
+                if len(judge_specs) >= 2:
+                    break
+            for cand in auto_pool:
+                if len(judge_specs) >= 2:
+                    break
+                if cand not in judge_specs:
+                    judge_specs.append(cand)
+
+            async def _run_judge(j_idx: int, j_spec: str) -> tuple[str, str]:
+                j_label = f"交叉评审官 #{j_idx + 1} (`{j_spec}`)"
+                orig_effective = effective_prompt
+                try:
+                    # Pass only stage2_prompt directly without re-sending giant raw files twice
+                    j_lower = j_spec.lower()
+                    s2_budget = min(rem_stage2, 60)
+                    if j_lower in ("anthropic", "claude") or j_lower.startswith("anthropic:") or j_lower.startswith("claude:"):
+                        m_id = j_spec.split(":", 1)[1].strip() if ":" in j_spec else ""
+                        res = await ask_anthropic(prompt=stage2_prompt, model=m_id, system_prompt=stage2_sys, timeout_sec=s2_budget)
+                    elif j_lower == "deepseek" or j_lower.startswith("deepseek:"):
+                        m_id = j_spec.split(":", 1)[1].strip() if ":" in j_spec else "deepseek-v4-pro"
+                        res = await ask_deepseek(prompt=stage2_prompt, model=m_id or "deepseek-v4-pro", system_prompt=stage2_sys, timeout_sec=s2_budget)
+                    elif j_lower.startswith("wb2api:") or j_lower.startswith("wb:"):
+                        res = await ask_wb2api(prompt=stage2_prompt, model=j_spec.split(":", 1)[1].strip(), system_prompt=stage2_sys, reasoning_effort="low", timeout_sec=s2_budget)
+                    elif j_lower.startswith("ourfreemodel:") or j_lower.startswith("ofm:"):
+                        res = await ask_ourfreemodel(prompt=stage2_prompt, model=j_spec.split(":", 1)[1].strip(), system_prompt=stage2_sys, timeout_sec=s2_budget)
+                    elif ":" in j_spec and j_spec.split(":", 1)[0].strip().lower() in EXTRA_PROVIDERS:
+                        p_id, m_id = j_spec.split(":", 1)
+                        res = await ask_provider(provider=p_id.strip().lower(), prompt=stage2_prompt, model=m_id.strip(), system_prompt=stage2_sys, timeout_sec=s2_budget)
+                    else:
+                        res = f"ERROR: Unsupported Stage-2 judge '{j_spec}'."
+                    return j_label, res
+                finally:
+                    _ = orig_effective
+
+            if judge_specs:
+                judge_results = await asyncio.gather(*(_run_judge(i, sp) for i, sp in enumerate(judge_specs)), return_exceptions=True)
+                s2_parts: list[str] = ["## Stage 2: 匿名交叉互评（LLM Council Peer Review）\n"]
+                s2_parts.append("### 匿名身份对照（仅交由主控 Chairman 终审使用）\n" + "\n".join(anon_key_lines))
+                for jr in judge_results:
+                    if isinstance(jr, Exception):
+                        s2_parts.append(f"### Judge Error\n{type(jr).__name__}: {jr}")
+                    else:
+                        jl, jt = jr
+                        pairs.append((jl, jt))
+                        s2_parts.append(f"### {jl}\n\n{jt}")
+                sections.append("\n\n".join(s2_parts))
+        else:
+            sections.append("## Stage 2: 匿名交叉互评（已跳过）\n\n> 剩余总预算不足 25s，已保留全部 Stage-1 初审结果交由主控裁决。")
+
     alerts = await _collect_fast_runtime_alerts(pairs)
     banner = _format_alert_banner(alerts)
     if banner:

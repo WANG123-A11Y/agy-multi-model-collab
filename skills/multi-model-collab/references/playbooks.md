@@ -77,22 +77,22 @@ Read only the matching playbook below and paste/adapt its **Context Checklist** 
 
 ## 5. Round-2 Regression Check (`team="fast"`, `git_diff=True`)
 
-Use **only** after fixing P0/P1 findings on core logic/formulas, and stop after Round 2:
+Use **only** after fixing P0/P1 findings on core logic/formulas, and stop after Round 2. In your Chairman summary, classify every prior P0/P1 item strictly from current files/test runs as `RESOLVED`, `PARTIAL`, `OPEN`, or `REGRESSED`:
 
 ```text
 审查目标：仅做改后回归复检（第 2 轮封顶）。
 上次修复的 P0/P1 摘要：<在此填入 2-4 条已修复点>
 请严格只检查：
-1. 上述 P0/P1 问题是否已彻底修复；
+1. 上述 P0/P1 问题是否已彻底修复（逐条给出 RESOLVED / PARTIAL / OPEN / REGRESSED 证据）；
 2. 本次 diff 是否引入新的 Bug、边界崩溃或接口回归。
 禁止发散提出新的风格或锦上添花建议。
 ```
 
 ---
 
-## 6. High-Disagreement Anonymous Cross-Examination (`multi_model_review` with 2 heterogeneous targets)
+## 6. High-Disagreement Anonymous Cross-Examination (`peer_review=True` or 2-model `multi_model_review`)
 
-Use **only** when Round-1 experts sharply contradict each other on a P0 issue and local inspection remains inconclusive. Anonymize model names (`Expert A` vs `Expert B`) to prevent anchoring bias:
+Prefer passing `peer_review=True` directly to `run_team` for high-stakes architecture decisions or pre-submission reviews (Stage 2 automatically anonymizes Stage-1 outputs as `Expert A / B / C` and hides provider/model names). If running a manual Round-2 tie-breaker via `multi_model_review`, anonymize both sides first:
 
 ```text
 两位匿名专家就以下 P0 核心问题产生直接分歧：

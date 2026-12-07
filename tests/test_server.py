@@ -301,6 +301,37 @@ class TestBridgeServer(unittest.IsolatedAsyncioTestCase):
         self.assertIn("归档已拦截", blocked_note)
         self.assertFalse(blocked_env.exists())
 
+    async def test_llm_council_anonymous_peer_review_hides_model_names(self) -> None:
+        self.srv.ENV_FILE.write_text("DEEPSEEK_API_KEY=dummy-key\n", encoding="utf-8")
+        self.srv._DS_BALANCE_CACHE["ts"] = 9999999999.0
+        self.srv._DS_BALANCE_CACHE["data"] = {
+            "status": "ok",
+            "is_available": True,
+            "balances": [{"currency": "CNY", "total_balance": "50.00"}],
+        }
+        stage2_prompts: list[str] = []
+
+        async def fake_ds(prompt, model="deepseek-v4-pro", system_prompt="", **kwargs):
+            if "LLM Council 第二阶段" in system_prompt:
+                stage2_prompts.append(prompt)
+                return "专家 A 的 P0 证据最扎实，专家 B 的某条意见缺乏依据。"
+            return "P0: 发现边界溢出。\n\n---\n[deepseek | model=deepseek-v4-pro | 1.2s]"
+
+        clean_env = {k: v for k, v in os.environ.items() if not k.endswith("_API_KEY") and k != "WB2API_DIR"}
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            with mock.patch.object(self.srv, "ask_deepseek", side_effect=fake_ds):
+                with mock.patch.object(Path, "is_dir", return_value=False):
+                    report = await self.srv.run_team(prompt="审一下算法设计", team="core", peer_review=True)
+
+        self.assertIn("Stage 2: 匿名交叉互评", report)
+        self.assertIn("匿名身份对照", report)
+        self.assertTrue(len(stage2_prompts) >= 1)
+        # Verify Stage 2 judge received anonymized Expert A/B/C without raw provider/model footer identity
+        self.assertIn("### 专家 A", stage2_prompts[0])
+        self.assertIn("### 专家 B", stage2_prompts[0])
+        self.assertNotIn("model=deepseek-v4-pro", stage2_prompts[0])
+        self.assertNotIn("数学与逻辑推演官", stage2_prompts[0])
+
 
 if __name__ == "__main__":
     unittest.main()

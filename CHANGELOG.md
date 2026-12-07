@@ -1,5 +1,17 @@
 # Changelog
 
+## [v1.4.0] - 2026-12-07
+
+### Added
+- **LLM Council 三阶段匿名互评模式（`run_team(..., peer_review=True)`）**：受 `karpathy/llm-council` 启发，开启后在 Stage 1 独立盲审完成后自动隐去全部模型/厂商/角色标识（化名 `专家 A / B / C`），由 2 路异构评审官并行执行 Stage 2 匿名交叉挑刺与误报排查，并将匿名身份对照表交由 Antigravity 主控（Chairman）做最终实证裁决。
+- **对标业界头部多模型 Skill 重构 `SKILL.md`（精简至 75 行）**：
+  - 增加 **`DO NOT USE` 排除边界**，防止简单单行修改/语法查询误触发多模型联审；
+  - 确立 **Default Review-Only（非破坏性）** 铁律，明确区分“只审不改”与“授权修改”；
+  - 引入 **Anti-Performative 4 步实证链（`READ → VERIFY → EVALUATE → EXECUTE`）** 与 **Unanimous vs. Unique Findings** 分类规则（保护单模型独苗高价值发现，绝不按多数票直接丢弃）；
+  - 新增极简 **Chairman Review Header** 与第 2 轮 **Cross-Round Status（`RESOLVED / PARTIAL / OPEN / REGRESSED`）**；
+  - 遵循 Single Source of Truth 去重原则，团队速查表只描述用途，实时成员路由统一以 `list_teams()` / `teams.json` 为准。
+- **测试扩展**：`tests/test_server.py` 扩展至 11 项单元测试，验证 `peer_review=True` 严格剥离模型名与角色标识并输出匿名对照表。
+
 ## [v1.3.0] - 2026-12-07
 
 ### Added

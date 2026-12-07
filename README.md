@@ -24,11 +24,11 @@
   - 主路线超过 30s 无首字输出自动熔断切换下一条可用备线，避免卡死耗尽预算；
   - 已流式接收的正文即使触及总超时上限也会完整保留；
   - 内置 `429/502/503` 轻量退避重试、全平台 `stream_options` 真实 Token 统计（自动兼容不支持该字段的网关）。
-- **专业级审校闭环 Skill 协议 + 按需场景剧本（`references/playbooks.md`）**：
-  - **两轮封顶防死循环**：第 1 轮深度联审修完 P0/P1 后，仅核心改动触发 `fast + git_diff` 限定回归复检，禁止发散挑新毛病；
-  - **高分歧匿名质证**：仅在 P0 核心结论出现专家冲突且本地核验存疑时，隐去模型名触发 2 模型短平快质证；
-  - **最小充分喂料 & 误报驳回栏**：主控输出强制区分「共识实锤 / 分歧与裁决 / 已驳回误报（附核查依据）/ P0-P2 清单」；
-  - **按需加载 6 套剧本**（数模公式、代码上线审计、Reviewer #2 模拟审稿、架构选型辩论、二轮回归、匿名质证），不浪费日常主控上下文；
+- **专业级审校闭环 Skill 协议 + LLM Council 匿名互评 + 按需剧本（`references/playbooks.md`）**：
+  - **默认只读防误改 & 反阿谀 4 步实证链**：审查请求默认 `Review-Only` 不擅自改文件；强制 `READ → VERIFY → EVALUATE → EXECUTE`，区分「全票共识（2+ 模型）」与「独苗发现（单模型独特洞察，必须本地实证、绝不按多数票误删）」；
+  - **可选三阶段 LLM Council 匿名互评（`peer_review=True`）**：重磅决策或高分歧时，Stage 2 自动隐去所有模型与角色名（化名 `专家 A / B / C`）进行盲审交叉挑刺，再由主控（Chairman）做最终实证裁决；
+  - **两轮封顶防死循环 & 跨轮状态追踪**：第 1 轮深度联审修完 P0/P1 后，仅核心改动触发 `fast + git_diff` 限定回归复检并逐条标注 `RESOLVED / PARTIAL / OPEN / REGRESSED`；
+  - **按需加载 6 套剧本**（数模公式、代码上线审计、Reviewer #2 模拟审稿、架构选型辩论、二轮回归、匿名质证），精简主 `SKILL.md`（含清晰 `DO NOT USE` 防误触发边界，不浪费日常上下文）；
   - 支持 **`save_report_path`** 安全落盘完整原始审稿日志（自动拦截敏感路径），并在长审 2 轮后温和提醒 `/compact`。
 - **代码与论文审查增强**：
   - `file_paths` 支持 **`path:start-end` 行号切片**与 UTF-8 安全截断（不劈开多字节中文字符）；
@@ -180,6 +180,7 @@ npm run build
 | **MCP Python SDK (`FastMCP`)** | [modelcontextprotocol/python-sdk](https://github.com/modelcontextprotocol/python-sdk) | 驱动本插件的 MCP 服务端与工具注册 |
 | **MCP Apps SDK (`@modelcontextprotocol/ext-apps`)** | [modelcontextprotocol/ext-apps](https://github.com/modelcontextprotocol/ext-apps) | 驱动 Antigravity 侧边栏/全屏原生交互式「多模型额度」窗口 |
 | **OpenAI Codex CLI** | [openai/codex](https://github.com/openai/codex) | 可选本地只读仓库审计后端（默认不启用，且不推荐将个人订阅直接桥接进 Antigravity 日常使用） |
+| **LLM Council / PAL MCP（设计灵感）** | [karpathy/llm-council](https://github.com/karpathy/llm-council) · [BeehiveInnovations/pal-mcp-server](https://github.com/BeehiveInnovations/pal-mcp-server) | 借鉴了三阶段匿名盲审（First Opinions → Anonymous Peer Review → Chairman Synthesis）与隔离式多模型共识审查思想 |
 
 > **独立性声明**：本仓库**不包含、不内置也不重新分发**上述 `dsh-our-free-model`、`deepseek-harness` 或 `workbuddy2api-panel` 的任何源码或二进制产物，仅通过标准 OpenAI 兼容 HTTP 接口与本地配置约定进行可选对接。如需使用对应后端，请前往上述上游仓库按其开源协议与合规条款自行部署。
 

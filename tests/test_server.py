@@ -288,6 +288,19 @@ class TestBridgeServer(unittest.IsolatedAsyncioTestCase):
         self.assertIn("额度与限流提醒", report)
         self.assertIn("daily_free", report)
 
+    def test_save_report_safely_archives_and_blocks_sensitive_targets(self) -> None:
+        report_file = self.tmp_dir / "reviews" / "round1.md"
+        note = self.srv._save_report_safely("# Review Report\nOK", str(report_file))
+        self.assertIn("完整原始报告已归档", note)
+        self.assertTrue(report_file.is_file())
+        self.assertIn("Review Report", report_file.read_text(encoding="utf-8"))
+
+        # Must refuse overwriting sensitive files such as .env or bridge.env
+        blocked_env = self.tmp_dir / ".env"
+        blocked_note = self.srv._save_report_safely("bad", str(blocked_env))
+        self.assertIn("归档已拦截", blocked_note)
+        self.assertFalse(blocked_env.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

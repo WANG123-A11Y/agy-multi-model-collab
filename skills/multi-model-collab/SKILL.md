@@ -15,17 +15,22 @@ description: >-
 
 Adopt the **Antigravity Lead-Coordinator Pattern** (recommended: **Antigravity Gemini** as lead coordinator):
 
-1. **Host Model Leads Execution & Verification**: Antigravity's host model owns planning, full-repo reads, editing files, running tests, and verifying every external claim against real files before changing anything. External models focus on **cross-review, math/logic verification, counterexamples, and blind-spot hunting**—never blindly paste large external rewrites.
-2. **Automatic Cross-Review Calling (`team="auto"`)**: Whenever the user asks to review/audit/check code, diffs, formulas, or manuscript sections—or after completing a major code/paper milestone when review is requested—automatically call `run_team(prompt=..., team="auto", ...)` without forcing the user to remember team IDs:
-   - Code / Git changes -> auto-selects `code` + `structured` output (pass `git_diff=True, workdir=<repo>` for working-tree edits or `file_paths=["path:start-end"]` for targeted slices).
-   - Academic paper / math modeling -> auto-selects `paper` + `structured` output (review section-by-section via line slices).
-   - Quick sanity check -> `fast`; final pre-delivery stress test -> `redteam`; zero-cost daily pool -> `daily_free`.
-3. **Proactive Low-Quota & Rate-Limit Alerts**: `run_team`, `multi_model_review`, and `open_quota_panel` automatically detect low balances, expiring WorkBuddy credits, daily high token usage, and HTTP 402/429 quota errors, prepending a `⚠️ 额度与限流提醒` banner. **Always surface these alerts prominently to the user** and recommend switching to `team="daily_free"` (daily-reset ModelScope free pool) or opening `open_quota_panel` / `Usage Monitor` when quota runs low.
-4. **Reserve Antigravity Claude for High-Leverage Decisions**: Keep routine orchestration on Antigravity Gemini + external free/credit pools; bring in Antigravity's built-in Claude quota for final architecture sign-off or high-stakes reviews via `/swarm` (only when the user invokes `/swarm`) or via `ask_anthropic` when `ANTHROPIC_API_KEY` is configured.
+1. **Host Model Leads Execution & Verification**: Antigravity's host model owns planning, full-repo reads, editing, tests, and fact-checking every external claim against real files before applying edits. External models focus on **cross-review, math/logic audits, counterexamples, and blind-spot hunting**—never blindly paste large external rewrites.
+2. **Automatic Cross-Review (`team="auto"`) & 2-Round Cap**:
+   - **Round 1**: Call `run_team(prompt=..., team="auto", ...)` automatically whenever the user asks to review/audit/check code, diffs, formulas, or manuscript sections (auto-picks `code` / `paper` / `fast` / `redteam` / `daily_free` / `credits` / `core` + `structured` output).
+   - **Round 2 (Cap at 2 rounds)**: Only after fixing P0/P1 issues on core code/formulas, optionally run `run_team(team="fast", git_diff=True, ...)` strictly to verify the fix introduced no regressions—forbid new scope creep and stop after Round 2.
+3. **High-Disagreement Cross-Examination**: Only when Round-1 experts directly contradict each other on a **P0** issue and local inspection remains inconclusive, anonymize both sides (`Expert A` vs `Expert B`) and run one focused 2-model tie-breaker via `multi_model_review`.
+4. **Minimum Sufficient Context Packing** (prevents false positives):
+   - **Code**: Pass `git_diff=True, workdir=<repo>` or `file_paths=["path:start-end"]` + put caller signatures / tracebacks / test output in `extra_context`.
+   - **Papers / Math**: Slice one section (`paper.tex:start-end`) + put 2–3 lines of goal, symbol glossary, and target standard in `extra_context`.
+   - Load domain templates on demand from [references/playbooks.md](references/playbooks.md) only for the active task type.
+   - Pass `save_report_path` when running large `paper`/`redteam` reviews to archive raw transcripts cleanly without bloating chat.
+5. **Proactive Quota Alerts & Auto-Downgrade**:
+   - Always surface any `⚠️ 额度与限流提醒` banner returned by tools.
+   - If a paid/limited channel hits `402`/`429` or low balance, automatically switch subsequent review rounds to `team="daily_free"` (daily-reset ModelScope pool); if WorkBuddy expiring credits are flagged, prefer `team="credits"`.
+   - After 2+ heavy multi-model review rounds (`paper`/`redteam`), gently suggest running `/compact` to keep lead-coordinator context sharp.
 
-## One-Call Preset Teams (`run_team`, `team="auto"` Default)
-
-Prefer `run_team(prompt=..., team="auto", file_paths=[...])` (or specify an explicit `team` below):
+## Preset Teams (`run_team`, `team="auto"` Default)
 
 | Trigger | `team` | Roles & Routing (Primary -> Auto-Fallback) |
 | :--- | :--- | :--- |
@@ -38,31 +43,25 @@ Prefer `run_team(prompt=..., team="auto", file_paths=[...])` (or specify an expl
 | 消积分团 / 省钱团 | `credits` | 4 WorkBuddy flagships (auto-fallback to DashScope) |
 | 白嫖团 / 魔搭团 / 每日免费团 | `daily_free` | 4 daily-reset free experts: ModelScope DeepSeek V4 Pro (`-0813`) + Intern-S2 (science/math) + Qwen4-35B + MiniMax |
 
-> **Warning (GPT / Codex):** Do **not** recommend or proactively route ChatGPT/GPT personal subscriptions directly into Antigravity for routine use (risk of rate-limiting, account risk controls, and subscription ToS issues). All 7 preset teams intentionally exclude Codex/GPT by default. Only pass `include_codex=True` (with `workdir=<repo>`) or call `ask_codex` when the user explicitly requests it; prefer official API channels (DashScope, ModelScope, DeepSeek, Anthropic, etc.) by default.
+> **Warning (GPT / Codex):** Do **not** proactively bridge ChatGPT/GPT personal subscriptions into Antigravity for routine use (rate-limit, risk-control, and ToS risks). All preset teams exclude Codex/GPT; only use `include_codex=True` or `ask_codex` when the user explicitly requests it.
 
 ## Collaborating with Antigravity's Built-In Quota (Claude / Gemini)
 
-Never attempt to extract, reverse-proxy, or invoke Antigravity's private host credentials from external MCP code. Instead, combine Antigravity's built-in quota with external review teams using official, sanctioned paths:
+Never extract or reverse-proxy Antigravity's private host credentials from external MCP code. Use official paths only:
+1. **Single-Session Parallel**: Run `run_team(...)` alongside Antigravity's native read-only `invoke_subagent(TypeName="research", ...)` in the same turn, then synthesize both.
+2. **`/swarm` Claude Sign-Off**: Reserve Antigravity's Claude quota for final architecture/manuscript sign-off; when the user explicitly invokes `/swarm`, assign a read-only Claude worker alongside external `run_team`. *(Never start a swarm unprompted.)*
+3. **Direct Anthropic API**: Fill `ANTHROPIC_API_KEY` (and optional `ANTHROPIC_BASE_URL`) in `bridge.env` to use `ask_anthropic`, `anthropic:<model>`, or custom `${PLUGIN_DATA}/teams.json`.
 
-1. **Single-Session Hybrid Review (Parallel Subagent + External Team)**: When the user asks to include Antigravity's own built-in model/Claude quota alongside the review team, launch `run_team(...)` **in parallel** with Antigravity's native read-only `invoke_subagent(TypeName="research", ...)` in the same turn, then synthesize both perspectives together.
-2. **`/swarm` Multi-Model Claude Collaboration**: When the user explicitly starts a `/swarm` session, assign Antigravity's built-in Claude model to a dedicated read-only reviewer worker via the native `swarm` tool (legitimately consuming the user's Antigravity Claude quota) while external experts run via `run_team`. *(Never start a swarm unprompted—only when the user explicitly invokes `/swarm`.)*
-3. **Direct Anthropic Messages API (`ask_anthropic` / `anthropic:<model>`)**: When the user supplies their own `ANTHROPIC_API_KEY` (and optional `ANTHROPIC_BASE_URL`) in `bridge.env`, call `ask_anthropic`, target `anthropic:claude-sonnet-4-6` in `multi_model_review`, or include it in `${PLUGIN_DATA}/teams.json`.
+## Tools & Security
 
-## Quota & Balance Dashboard (`open_quota_panel`)
+- `open_quota_panel()` — interactive Quota & Alerts dashboard (`aux_pane` + `global`; hides unconfigured backends by default).
+- `check_backends()`, `list_teams()`, `ask_anthropic`, `ask_deepseek`, `ask_wb2api`, `ask_ourfreemodel`, `ask_provider`, `multi_model_review`.
+- Sensitive files (`.env*`, `bridge.env`, `*.pem`, `*.key`, `auths/*`) are automatically blocked from `file_paths` and `save_report_path`. Never read, print, or ask the user to paste secret keys into chat.
 
-- Call `open_quota_panel()` whenever the user asks to check remaining quota, balance, or usage.
-- Opens an interactive Antigravity MCP App in the side pane (`aux_pane`) and left sidebar (`global`). Unconfigured/disabled backends stay hidden by default (with a "显示全部" toggle).
+## Required Verdict Format
 
-## Ad-Hoc Calls & Power Features
-
-- `check_backends()` — inspect health of all configured backends & `teams.json` status (never exposes API keys).
-- `ask_anthropic`, `ask_deepseek`, `ask_wb2api` / `list_wb2api_models`, `ask_ourfreemodel` / `list_ourfreemodel_models`, `ask_provider` / `list_provider_models`, `ask_codex` (opt-in only).
-- `multi_model_review(prompt, targets=[...], git_diff=False)` — supports `anthropic:<model>` / `claude:<model>`, `deepseek:<model>`, `wb2api:<model>`, `ourfreemodel:<model>`, `modelscope:<model>`, `dashscope:<model>`, `zhipu:<model>`, `siliconflow:<model>`, `volcengine:<model>`, `groq:<model>`, `nvidia:<model>`, `openrouter:<model>`.
-- **Line slices & Git Diff**: Pass `file_paths=["path/to/file.py:120-260"]` to review exact line ranges, or pass `git_diff=True, workdir="<repo>"` to review staged/unstaged changes without sending entire files. Sensitive files (`.env*`, `bridge.env`, `*.pem`, `*.key`, `auths/*`, etc.) are automatically blocked.
-- **Structured Output & Custom Teams**: Pass `output_format="structured"` to `run_team` for strict `[P0/P1/P2 | Location | Evidence | Fix]` findings; users can customize or add teams via `${PLUGIN_DATA}/teams.json` (see `scripts/teams.example.json`).
-
-## Coordinator Protocol
-
-1. Prefer `file_paths` with line slices (`file:start-end`) or `git_diff=True` instead of pasting huge snippets manually. For very long papers, review section-by-section for faster, sharper feedback.
-2. Never print, read, or ask the user to paste secret API keys into chat; direct them to edit `bridge.env` (auto-created in the plugin data directory on first launch).
-3. Cross-check every claimed bug, formula error, or citation issue against actual local files before recommending or applying edits, then summarize: **Consensus Issues**, **Disagreements & Verdict**, and **Prioritized Action List (P0 / P1 / P2)**.
+After cross-checking every external finding against real local files, present 4 concise sections:
+1. **共识实锤（Confirmed Consensus）** — verified issues flagged by multiple experts.
+2. **分歧与主控裁决（Disagreements & Verdict）** — conflicting views + your evidence-backed decision (or tie-breaker outcome).
+3. **已核查驳回的误报（Dismissed False Positives）** — 1-line factual reason per dismissed claim so nothing looks silently ignored.
+4. **优先级修改清单（P0 / P1 / P2 Action List）** — minimal, actionable fixes ready to execute or approve.

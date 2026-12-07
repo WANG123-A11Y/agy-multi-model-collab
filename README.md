@@ -24,6 +24,12 @@
   - 主路线超过 30s 无首字输出自动熔断切换下一条可用备线，避免卡死耗尽预算；
   - 已流式接收的正文即使触及总超时上限也会完整保留；
   - 内置 `429/502/503` 轻量退避重试、全平台 `stream_options` 真实 Token 统计（自动兼容不支持该字段的网关）。
+- **专业级审校闭环 Skill 协议 + 按需场景剧本（`references/playbooks.md`）**：
+  - **两轮封顶防死循环**：第 1 轮深度联审修完 P0/P1 后，仅核心改动触发 `fast + git_diff` 限定回归复检，禁止发散挑新毛病；
+  - **高分歧匿名质证**：仅在 P0 核心结论出现专家冲突且本地核验存疑时，隐去模型名触发 2 模型短平快质证；
+  - **最小充分喂料 & 误报驳回栏**：主控输出强制区分「共识实锤 / 分歧与裁决 / 已驳回误报（附核查依据）/ P0-P2 清单」；
+  - **按需加载 6 套剧本**（数模公式、代码上线审计、Reviewer #2 模拟审稿、架构选型辩论、二轮回归、匿名质证），不浪费日常主控上下文；
+  - 支持 **`save_report_path`** 安全落盘完整原始审稿日志（自动拦截敏感路径），并在长审 2 轮后温和提醒 `/compact`。
 - **代码与论文审查增强**：
   - `file_paths` 支持 **`path:start-end` 行号切片**与 UTF-8 安全截断（不劈开多字节中文字符）；
   - 支持 **`git_diff=True`** 直接审查工作区暂存/未暂存改动；
@@ -124,7 +130,9 @@ agy-multi-model-collab/
 ├── plugin.json                        # Antigravity 插件清单
 ├── mcp_config.json                    # MCP 服务配置（使用 ${PLUGIN_ROOT} 与 ${PLUGIN_DATA}）
 ├── assets/logo.svg                    # 插件图标
-├── skills/multi-model-collab/SKILL.md # Antigravity 协作技能说明
+├── skills/multi-model-collab/
+│   ├── SKILL.md                       # 精简主控协作协议（自动选团/两轮闭环/误报驳回/额度降级）
+│   └── references/playbooks.md        # 按需加载的 6 套场景审查剧本
 ├── scripts/
 │   ├── server.py                      # FastMCP 服务端 + SSE 流式调度 + MCP App 资源
 │   ├── quota_app.html                 # 预构建单文件交互额度看板（开箱即用）

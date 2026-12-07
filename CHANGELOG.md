@@ -1,5 +1,13 @@
 # Changelog
 
+## [v1.3.0] - 2026-12-07
+
+### Added
+- **按需加载的场景审查剧本库（`skills/multi-model-collab/references/playbooks.md`）**：提供数模/公式核查、代码上线前审计、Reviewer #2 模拟审稿、架构选型辩论、二轮回归复检、高分歧匿名质证 6 套实战剧本，按任务按需读取，不占用日常主控上下文。
+- **精简版闭环 Skill 协议（`SKILL.md`）**：固化两轮封顶回归闭环（防死循环）、高分歧 P0 匿名二轮质证、最小充分喂料清单、四栏裁决格式（新增「已核查驳回的误报 Dismissed」）、触发缺额告警自动降级至 `daily_free`/`credits` 以及多轮长审后温和提醒 `/compact`。
+- **审稿报告安全归档（`save_report_path`）**：`run_team` 与 `multi_model_review` 新增可选 `save_report_path` 参数，可将完整原始多模型审稿日志落盘为 Markdown（复用敏感路径拦截护栏，拒绝覆盖 `.env`/密钥文件）。
+- **测试覆盖**：`tests/test_server.py` 扩展至 10 项测试，覆盖 `save_report_path` 正常归档与敏感路径写入拦截。
+
 ## [v1.2.0] - 2026-12-07
 
 ### Added

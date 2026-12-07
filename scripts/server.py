@@ -576,6 +576,22 @@ def _format_alert_banner(alerts: list[dict[str, str]]) -> str:
     return "\n".join(lines)
 
 
+def _save_report_safely(report_text: str, save_report_path: str) -> str:
+    """Optionally persist full raw review report to a non-sensitive local file; returns status note."""
+    raw = (save_report_path or "").strip()
+    if not raw:
+        return ""
+    dest = Path(raw).expanduser()
+    if _is_sensitive_path(dest):
+        return f"> ⚠️ [归档已拦截] 拒绝写入敏感路径：`{dest}`"
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(report_text, encoding="utf-8")
+        return f"> 💾 [完整原始报告已归档] `{dest.resolve()}`"
+    except OSError as exc:
+        return f"> ⚠️ [归档失败] 无法写入 `{dest}`：{exc}"
+
+
 # Auto-fallback pool used when a team member's primary/explicit fallbacks are not configured locally.
 _AUTO_FALLBACK_ROUTES: list[str] = [
     "dashscope:qwen4-max",
@@ -2188,6 +2204,7 @@ async def multi_model_review(
     git_diff: bool = False,
     system_prompt: str = "",
     include_reasoning: bool = False,
+    save_report_path: str = "",
     timeout_sec: int = 180,
 ) -> str:
     """Send the same prompt/files (or git diff) in parallel to multiple models and return a side-by-side report.
@@ -2310,7 +2327,9 @@ async def multi_model_review(
     banner = _format_alert_banner(alerts)
     if banner:
         sections.insert(0, banner)
-    return "\n\n---\n\n".join(sections)
+    final_report = "\n\n---\n\n".join(sections)
+    save_note = _save_report_safely(final_report, save_report_path)
+    return f"{save_note}\n\n{final_report}" if save_note else final_report
 
 
 @mcp.tool()
@@ -2351,9 +2370,10 @@ async def run_team(
     workdir: str = "",
     include_reasoning: bool = False,
     reasoning_effort: str = "",
+    save_report_path: str = "",
     timeout_sec: int = 120,
 ) -> str:
-    """Run a curated multi-model expert team in parallel with auto team selection, SSE streaming, TTFB circuit-breaking, dynamic failover, and proactive low-quota alerts.
+    """Run a curated multi-model expert team in parallel with auto team selection, SSE streaming, TTFB circuit-breaking, dynamic failover, optional report archiving, and proactive low-quota alerts.
 
     Args:
         prompt: The question, task, or review request for the team.
@@ -2366,6 +2386,7 @@ async def run_team(
         workdir: Optional workspace path passed to git_diff / Codex.
         include_reasoning: When True, include reasoning_content if returned by reasoning models.
         reasoning_effort: Optional reasoning effort for wb2api/codex ('low', 'medium', 'high'). Defaults to 'low' for 'fast' and 'medium' for others.
+        save_report_path: Optional file path to archive the full raw multi-model Markdown report locally (sensitive paths blocked).
         timeout_sec: Total wall-clock budget per member in seconds (default 120, kept safely under Antigravity's 180s MCP limit).
     """
     teams_map, _ = _load_teams()
@@ -2570,7 +2591,9 @@ async def run_team(
     banner = _format_alert_banner(alerts)
     if banner:
         sections.insert(1, banner)
-    return "\n\n---\n\n".join(sections)
+    final_report = "\n\n---\n\n".join(sections)
+    save_note = _save_report_safely(final_report, save_report_path)
+    return f"{save_note}\n\n{final_report}" if save_note else final_report
 
 
 # ── Quota & Usage Dashboard (Native Antigravity MCP App) ──────────────────────

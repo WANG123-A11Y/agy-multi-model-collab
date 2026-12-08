@@ -1,0 +1,14 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 查阅文档与快速上手 / Documentation & Quickstart
+    url: https://github.com/WANG123-A11Y/agy-multi-model-collab#readme
+    about: 安装配置、自定义 teams.json、Antigravity 内置额度联动说明
+  - name: 安全漏洞私密反馈 / Security Policy
+    url: https://github.com/WANG123-A11Y/agy-multi-model-collab/blob/main/SECURITY.md
+    about: 发现密钥泄露、敏感文件绕过或其他安全隐患请勿在公开 Issue 披露
+  - name: 上游仓库：dsh-our-free-model
+    url: https://github.com/Ebony-Vinyl/dsh-our-free-model/issues
+    about: 若问题属于 our-free-model 渠道登录/独立网关本身，请前往上游反馈
+  - name: 上游仓库：WorkBuddy2API Panel
+    url: https://github.com/misakano7545/workbuddy2api-panel/issues
+    about: 若问题属于 wb2api-panel 账号池/签到/媒体生成本身，请前往上游反馈

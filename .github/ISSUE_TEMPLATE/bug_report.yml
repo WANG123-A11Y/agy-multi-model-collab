@@ -1,0 +1,72 @@
+name: Bug Report / 问题反馈
+description: 报告本插件（MCP 服务端、额度看板或 Skill 调度）中的 Bug 或异常行为
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请先确认：
+        - **切勿粘贴任何真实 API Key、Token、`bridge.env` 原文或个人账号凭据**；
+        - 若问题发生在 `dsh-our-free-model` 或 `workbuddy2api-panel` 上游网关内部（如上游渠道登录/签到），请直接前往对应上游仓库反馈。
+
+  - type: input
+    id: version
+    attributes:
+      label: 插件版本 / Plugin Version
+      description: 可在 plugin.json 或 Release 页面查看
+      placeholder: "例如：v1.4.0 或 main 分支 commit"
+    validations:
+      required: true
+
+  - type: input
+    id: env
+    attributes:
+      label: 运行环境 / Environment
+      description: 操作系统、Python 版本及 mcp 包版本
+      placeholder: "例如：Windows 11 / Python 3.12 / mcp 1.x"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: 涉及模块 / Component
+      options:
+        - MCP 服务端调度 (run_team / multi_model_review / 流式与容灾)
+        - 特定模型后端 (DeepSeek / Anthropic / DashScope / ModelScope / wb2api / our-free-model)
+        - 原生额度看板 UI (open_quota_panel / quota_app.html)
+        - 主动额度预警 (Proactive Quota Alerts)
+        - Skill 触发与工作流 (SKILL.md / playbooks.md)
+        - 安装 / 启动 / 跨平台配置
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与复现步骤 / Description & Steps to Reproduce
+      description: 请清晰说明你执行了什么操作、预期行为与实际结果
+      placeholder: |
+        1. 配置了...
+        2. 调用了 `run_team(...)` / 打开了额度看板...
+        3. 实际报错或异常现象...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏后的报错信息 / Redacted Logs
+      description: 请先删除任何 API Key、Token 或隐私路径后再粘贴
+      render: text
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: 提交前确认 / Checklist
+      options:
+        - label: 我已脱敏，未包含任何真实 API Key / Token / 隐私凭据
+          required: true
+        - label: 我已确认该问题属于本桥接插件，而非上游网关本身故障
+          required: true

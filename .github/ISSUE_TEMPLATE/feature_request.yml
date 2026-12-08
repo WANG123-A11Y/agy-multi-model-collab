@@ -1,0 +1,47 @@
+name: Feature Request / 功能或剧本建议
+description: 提议新增合规模型后端、审查剧本、看板增强或协作能力
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        欢迎提出改进建议！请注意本仓库遵循安全与合规边界（不接受绕过宿主权限、提取私有凭据、破解验证码或再分发上游二进制的提议）。
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: 建议类型 / Category
+      options:
+        - 新增官方/标准兼容模型后端
+        - 新增场景审查剧本 (references/playbooks.md)
+        - 多模型调度 / 容灾 / LLM Council 增强
+        - 交互式额度看板 UI 优化
+        - 文档 / 跨平台安装体验
+        - 其他
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 你想解决什么痛点 / Problem Statement
+      description: 描述你在使用中遇到的实际场景与不足
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: 期望方案 / Proposed Solution
+      description: 简述你希望的设计方式、参数形态或交互效果
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: pr_willingness
+    attributes:
+      label: 贡献意愿 / Contribution
+      options:
+        - label: 如果方案确认，我愿意提交 Pull Request 一起实现
+          required: false

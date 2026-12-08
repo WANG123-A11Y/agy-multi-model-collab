@@ -184,6 +184,16 @@ npm run build
 
 > **独立性声明**：本仓库**不包含、不内置也不重新分发**上述 `dsh-our-free-model`、`deepseek-harness` 或 `workbuddy2api-panel` 的任何源码或二进制产物，仅通过标准 OpenAI 兼容 HTTP 接口与本地配置约定进行可选对接。如需使用对应后端，请前往上述上游仓库按其开源协议与合规条款自行部署。
 
+---
+
+## 参与贡献 / Contributing
+
+欢迎提交 Issue、新模型后端适配、垂直领域审查剧本（`references/playbooks.md`）、看板 UI 改进与单元测试！
+
+- 贡献流程、本地测试与合规红线请阅读 **[CONTRIBUTING.md](./CONTRIBUTING.md)**
+- 社区互动规范请遵守 **[CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md)**
+- 发现安全漏洞或密钥泄露隐患请按 **[SECURITY.md](./SECURITY.md)** 私密反馈
+
 ## License
 
 [MIT](./LICENSE)
